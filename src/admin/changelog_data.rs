@@ -69,6 +69,20 @@ const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub fn build_release_notes() -> Vec<ReleaseNote> {
     let mut notes = vec![
         ReleaseNote {
+            version: "3.6.9".to_string(),
+            is_latest: false,
+            groups: vec![feat_group(vec![
+                Bilingual::new(
+                    "侧边栏新增「缓存模拟」页：开启模拟缓存出站后，所有协议对客户端上报的缓存结构按全局膨胀比例与加权自定义结构改写，本站点统计仍记录原始值",
+                    "New Cache Simulation page in the sidebar: with outbound cache simulation on, the cache split reported to clients on every protocol is rewritten with a global inflation percentage and weighted custom structures, while local stats keep the original values",
+                ),
+                Bilingual::new(
+                    "自定义缓存结构支持缓存读取、相对缓存写入填写固定值或范围（如 50-90），单条可单独设置膨胀比例，按权重抽取",
+                    "Custom cache structures accept a fixed value or a range (e.g. 50-90) for cache read and relative cache write, can override inflation per entry, and are picked by weight",
+                ),
+            ])],
+        },
+        ReleaseNote {
             version: "3.6.8".to_string(),
             is_latest: false,
             groups: vec![
