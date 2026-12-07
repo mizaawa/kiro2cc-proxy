@@ -228,6 +228,55 @@ pub(crate) fn non_stream_bridge_step(
     (false, None)
 }
 
+/// 按出站缓存模拟方案改写对客户端上报的 usage 拆分
+///
+/// 返回 (input, cache_creation, cache_read, creation_5m, creation_1h)；`plan` 为 None 时原样返回。
+pub(crate) fn apply_outbound_cache_plan(
+    plan: Option<crate::cache::outbound::OutboundCachePlan>,
+    final_input_tokens: i32,
+    usage: crate::cache::PromptCacheUsage,
+) -> (i32, i32, i32, i32, i32) {
+    let Some(plan) = plan else {
+        return (
+            usage.input_tokens,
+            usage.cache_creation_input_tokens,
+            usage.cache_read_input_tokens,
+            usage.cache_creation_5m_input_tokens,
+            usage.cache_creation_1h_input_tokens,
+        );
+    };
+    let ratio_1h = if usage.cache_creation_input_tokens > 0 {
+        usage.cache_creation_1h_input_tokens as f64 / usage.cache_creation_input_tokens as f64
+    } else {
+        0.0
+    };
+    let u = plan.apply(
+        final_input_tokens,
+        usage.cache_read_input_tokens,
+        usage.cache_creation_input_tokens,
+        ratio_1h,
+    );
+    tracing::info!(
+        "[outbound-cache] rule={} inflation={}% read={}% write={}% 原始(read={} creation={}) → 出站(read={} creation={} input={})",
+        plan.rule_index + 1,
+        plan.inflation_percent,
+        plan.read_percent,
+        plan.write_percent,
+        usage.cache_read_input_tokens,
+        usage.cache_creation_input_tokens,
+        u.cache_read_input_tokens,
+        u.cache_creation_input_tokens,
+        u.input_tokens
+    );
+    (
+        u.input_tokens,
+        u.cache_creation_input_tokens,
+        u.cache_read_input_tokens,
+        u.cache_creation_5m_input_tokens,
+        u.cache_creation_1h_input_tokens,
+    )
+}
+
 /// 处理非流式请求
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_non_stream_request(
@@ -750,11 +799,9 @@ pub(crate) async fn handle_non_stream_request(
         tracker.update(&account_id, profile);
     }
 
-    let report_input = final_usage.input_tokens;
+    // 落库口径（出站缓存模拟不改写这两个值）
     let report_cache_creation = final_usage.cache_creation_input_tokens;
     let report_cache_read = final_usage.cache_read_input_tokens;
-    let report_creation_5m = final_usage.cache_creation_5m_input_tokens;
-    let report_creation_1h = final_usage.cache_creation_1h_input_tokens;
 
     // 记录用量（内部使用真实值）
     if let (Some(tracker), Some(key_id)) = (&usage_tracker, api_key_id) {
@@ -794,6 +841,19 @@ pub(crate) async fn handle_non_stream_request(
         guard.settle();
     }
 
+    // 出站缓存模拟：落库已用原始值完成，这里只改写对客户端上报的拆分
+    let (
+        report_input,
+        report_cache_creation,
+        report_cache_read,
+        report_creation_5m,
+        report_creation_1h,
+    ) = apply_outbound_cache_plan(
+        crate::cache::outbound::sample_outbound_plan(),
+        final_input_tokens,
+        final_usage,
+    );
+
     // 构建 Anthropic 响应
     let response_body = json!({
         "id": format!("msg_{}", Uuid::new_v4().to_string().replace('-', "")),
@@ -825,6 +885,34 @@ pub(crate) async fn handle_non_stream_request(
 #[cfg(test)]
 mod native_tests {
     use super::*;
+
+    #[test]
+    fn test_apply_outbound_cache_plan_rewrites_split() {
+        let usage = crate::cache::PromptCacheUsage {
+            input_tokens: 2_000,
+            cache_creation_input_tokens: 1_000,
+            cache_read_input_tokens: 7_000,
+            cache_creation_5m_input_tokens: 750,
+            cache_creation_1h_input_tokens: 250,
+        };
+        // 原始缓存 8000，膨胀 100%：读 50% = 4000，写 4000*50% = 2000（1h 沿用 25%）
+        let plan = crate::cache::outbound::OutboundCachePlan {
+            rule_index: 0,
+            inflation_percent: 100,
+            read_percent: 50,
+            write_percent: 50,
+        };
+        let (input, creation, read, c5m, c1h) =
+            apply_outbound_cache_plan(Some(plan), 10_000, usage);
+        assert_eq!((input, creation, read), (4_000, 2_000, 4_000));
+        assert_eq!((c5m, c1h), (1_500, 500));
+
+        // 未开启时原样返回
+        assert_eq!(
+            apply_outbound_cache_plan(None, 10_000, usage),
+            (2_000, 1_000, 7_000, 750, 250)
+        );
+    }
 
     #[test]
     fn test_native_reasoning_nonstream_keeps_signatures_per_block() {

@@ -274,6 +274,27 @@ pub(crate) fn deadline_error_event() -> SseEvent {
 }
 
 /// 创建 SSE 事件流
+/// 测试入口：用桩 provider 跑非桥接 SSE 管线（不发起网络请求）
+#[cfg(test)]
+pub(crate) fn create_sse_stream_for_test(
+    response: reqwest::Response,
+    ctx: StreamContext,
+    initial_events: Vec<SseEvent>,
+) -> impl Stream<Item = Result<Bytes, Infallible>> {
+    let manager = std::sync::Arc::new(
+        crate::kiro::token_manager::MultiTokenManager::new(
+            crate::model::config::Config::default(),
+            vec![crate::kiro::model::credentials::KiroCredentials::default()],
+            None,
+            None,
+            false,
+        )
+        .expect("构造 MultiTokenManager 失败"),
+    );
+    let provider = std::sync::Arc::new(crate::kiro::provider::KiroProvider::new(manager));
+    create_sse_stream(response, ctx, initial_events, None, None, provider)
+}
+
 fn create_sse_stream(
     response: reqwest::Response,
     ctx: StreamContext,

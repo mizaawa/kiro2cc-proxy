@@ -86,6 +86,82 @@ mod tests {
     use super::{is_structured_output_format, pass_through_session_identity};
     use serde_json::json;
 
+    /// 出站缓存模拟经 Anthropic 管线改写后，OpenAI 两条流式转换都沿用改写后的口径
+    #[tokio::test]
+    async fn outbound_cache_reaches_openai_usage() {
+        let plan = crate::cache::outbound::OutboundCachePlan {
+            rule_index: 0,
+            inflation_percent: 120,
+            read_percent: 80,
+            write_percent: 50,
+        };
+        let events =
+            crate::anthropic::handlers::tests::outbound_cache::tests::run_pipeline(Some(plan))
+                .await;
+        // 与 anthropic::stream::scale_for_client 同口径（直通开关关闭时 × 0.6657 向上取整）
+        let passthrough = crate::anthropic::client_token_passthrough_enabled();
+        let scale = |n: i32| {
+            if passthrough {
+                n as i64
+            } else {
+                ((n as f64) * 0.6657).ceil() as i64
+            }
+        };
+        let (read, write, input) = (scale(14_400), scale(1_800), scale(3_800));
+        let parse = |frames: &[String]| -> Vec<serde_json::Value> {
+            frames
+                .iter()
+                .flat_map(|f| f.lines())
+                .filter_map(|l| l.strip_prefix("data: "))
+                .filter_map(|l| serde_json::from_str(l.trim()).ok())
+                .collect()
+        };
+
+        // Chat Completions
+        let mut chat = super::chat_response::ChatStreamConverter::new("gpt-5-codex", true);
+        let mut frames = Vec::new();
+        for (name, data) in &events {
+            frames.extend(chat.on_event(name, data));
+        }
+        let usage = parse(&frames)
+            .into_iter()
+            .find_map(|v| v.get("usage").filter(|u| !u.is_null()).cloned())
+            .expect("chat 应输出 usage 帧");
+        assert_eq!(
+            usage["prompt_tokens"].as_i64(),
+            Some(input + read + write),
+            "{usage}"
+        );
+        assert_eq!(
+            usage["prompt_tokens_details"]["cached_tokens"].as_i64(),
+            Some(read)
+        );
+
+        // Responses
+        let mut resp = super::responses_response::ResponsesStreamConverter::new(
+            "gpt-5-codex",
+            std::collections::HashSet::new(),
+        );
+        let mut frames = Vec::new();
+        for (name, data) in &events {
+            frames.extend(resp.on_event(name, data));
+        }
+        let completed = parse(&frames)
+            .into_iter()
+            .find(|v| v["type"] == "response.completed")
+            .expect("responses 应输出 response.completed");
+        let usage = &completed["response"]["usage"];
+        assert_eq!(
+            usage["input_tokens"].as_i64(),
+            Some(input + read + write),
+            "{usage}"
+        );
+        assert_eq!(
+            usage["input_tokens_details"]["cached_tokens"].as_i64(),
+            Some(read)
+        );
+    }
+
     #[test]
     fn structured_output_format_detection() {
         // Chat 的 response_format / Responses 的 text.format 同形

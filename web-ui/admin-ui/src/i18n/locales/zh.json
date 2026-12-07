@@ -134,6 +134,7 @@
     "toastVerifyDone": "验活完成：成功 {{success}}/{{total}}",
     "updateAvailable": "有新版本可用，点击前往更新",
     "navTheme": "主题设置",
+    "navCacheSim": "缓存模拟",
     "navDocs": "使用指南",
     "kiroLoginMenu": "登录账号"
   },
@@ -1065,6 +1066,40 @@
       "controls": "开关与选择",
       "quota": "用量进度",
       "notice": "主题已应用，开启你的专属工作台。"
+    }
+  },
+  "outboundCache": {
+    "title": "缓存模拟",
+    "headNote": "改写对客户端上报的缓存 token 结构，不影响本站点统计",
+    "capSwitch": "出站开关",
+    "capGlobal": "全局配置",
+    "capRules": "自定义缓存结构",
+    "enabled": "开启模拟缓存出站",
+    "enabledDesc": "开启后，所有协议（Anthropic / Claude Code / OpenAI Chat / Responses）出站响应的缓存 token 结构按下方配置改写；本站点的用量统计仍记录原始值。开启时会一并保存下方当前配置。",
+    "lockedHint": "模拟缓存出站已开启，下方配置已锁定；如需修改请先关闭开关。",
+    "inflation": "配置全局缓存膨胀比例",
+    "inflationDesc": "先把原始缓存总量按此比例放大，再拆分为缓存读取与缓存写入。填整数，默认 100（不膨胀）；自定义条目单独填写膨胀时以条目为准。",
+    "rulesDesc": "每个请求按权重抽中一条结构。缓存读取与相对缓存写入可填整数或范围（如 90 或 50-90，最大 100），范围在每次请求时随机取值；缓存膨胀留空则跟随全局。",
+    "addRule": "添加权重",
+    "removeRule": "删除第 {{index}} 条",
+    "keepOneRule": "至少保留一条",
+    "colRead": "缓存读取",
+    "colWrite": "相对缓存写入",
+    "colInflation": "缓存膨胀",
+    "colWeight": "权重",
+    "colProbability": "触发概率",
+    "followGlobal": "跟随全局 {{value}}",
+    "formula": "缓存读取 = 原始缓存 × 膨胀% × 读取%；缓存写入 = 原始缓存 × 膨胀% × (1 − 读取%) × 写入%；超出总输入的部分会被截断，总输入不变。",
+    "discard": "撤销修改",
+    "fixErrors": "请先修正标红的配置项",
+    "err": {
+      "required": "不能为空",
+      "int": "请填写整数或范围，如 90 或 50-90",
+      "percentMax": "不能超过 100",
+      "rangeOrder": "范围下限不能大于上限",
+      "inflationMax": "不能超过 10000",
+      "weightMin": "最小为 1",
+      "weightMax": "不能超过 1000000"
     }
   },
   "docs": {

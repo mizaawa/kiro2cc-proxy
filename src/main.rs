@@ -127,6 +127,22 @@ async fn main() {
             "会话 credits 汇总行已开启（showSessionCredits=true）：每次对话结束时在回复末尾展示 turn / session 消耗"
         );
     }
+    // 出站缓存模拟：配置不合法（如手改 config.json 把权重写成 0）时按关闭处理，避免改写出错误口径
+    {
+        let mut outbound = config.outbound_cache_simulation.clone();
+        if let Err(e) = outbound.validate() {
+            tracing::error!("出站缓存模拟配置无效，已按关闭处理: {}", e);
+            outbound.enabled = false;
+        }
+        if outbound.enabled {
+            tracing::info!(
+                "出站缓存模拟已开启（outboundCacheSimulation.enabled=true）：全局膨胀 {}%，{} 条规则；仅改写对客户端上报的缓存结构",
+                outbound.inflation_percent,
+                outbound.rules.len()
+            );
+        }
+        cache::outbound::set_outbound_cache_config(outbound);
+    }
     anthropic::set_write_chunking_max_lines(config.write_chunking_max_lines);
     anthropic::set_kiro_body_dump_enabled(config.dump_kiro_body);
     if config.dump_kiro_body {

@@ -27,6 +27,8 @@ import {
   setThinkingCollapse,
   getShowSessionCredits,
   setShowSessionCredits,
+  getOutboundCache,
+  setOutboundCache,
   getCliProtocol,
   setCliProtocol,
   getDumpKiroBody,
@@ -326,6 +328,25 @@ export function useSetShowSessionCredits() {
     mutationFn: setShowSessionCredits,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['showSessionCredits'] })
+    },
+  })
+}
+
+// 获取出站缓存模拟配置
+export function useOutboundCache() {
+  return useQuery({
+    queryKey: ['outboundCache'],
+    queryFn: getOutboundCache,
+  })
+}
+
+// 保存出站缓存模拟配置
+export function useSetOutboundCache() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: setOutboundCache,
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['outboundCache'] })
     },
   })
 }

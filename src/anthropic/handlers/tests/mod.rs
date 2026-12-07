@@ -4,4 +4,5 @@ mod bridge;
 mod error;
 mod final_events;
 mod models;
+pub(crate) mod outbound_cache;
 mod websearch;

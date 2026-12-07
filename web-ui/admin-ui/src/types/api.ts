@@ -532,3 +532,19 @@ export interface KiroDevicePollResponse {
   credentialId?: number
   message?: string
 }
+
+/** 出站缓存模拟：单条自定义缓存结构（百分比字段为 "90" 或 "50-90" 形式的字符串） */
+export interface OutboundCacheRule {
+  readPercent: string
+  writePercent: string
+  /** 为空（null）时跟随全局膨胀比例 */
+  inflationPercent: number | null
+  weight: number
+}
+
+/** 出站缓存模拟配置（GET/PUT /config/outbound-cache） */
+export interface OutboundCacheConfig {
+  enabled: boolean
+  inflationPercent: number
+  rules: OutboundCacheRule[]
+}

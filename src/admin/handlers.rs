@@ -504,6 +504,76 @@ fn persist_show_session_credits(
     })
 }
 
+/// GET /api/admin/config/outbound-cache
+/// 获取出站缓存模拟配置
+pub async fn get_outbound_cache() -> impl IntoResponse {
+    Json(crate::cache::outbound::outbound_cache_config())
+}
+
+/// PUT /api/admin/config/outbound-cache
+/// 整体替换出站缓存模拟配置（先校验，再热更新并持久化到 config.json；仅影响之后的新请求）
+pub async fn set_outbound_cache(
+    State(state): State<AdminState>,
+    payload: Result<
+        Json<crate::cache::outbound::OutboundCacheConfig>,
+        axum::extract::rejection::JsonRejection,
+    >,
+) -> impl IntoResponse {
+    let Json(payload) = match payload {
+        Ok(p) => p,
+        Err(e) => {
+            let error = super::types::AdminErrorResponse::invalid_request(format!(
+                "缓存模拟配置格式错误: {}",
+                e.body_text()
+            ));
+            return (axum::http::StatusCode::BAD_REQUEST, Json(error)).into_response();
+        }
+    };
+    if let Err(msg) = payload.validate() {
+        let error = super::types::AdminErrorResponse::invalid_request(msg);
+        return (axum::http::StatusCode::BAD_REQUEST, Json(error)).into_response();
+    }
+
+    // 热更新在锁内执行，保证内存与磁盘写入顺序一致（见 set_suggestion_mode 注释）
+    let _guard = state.persist_lock.lock();
+    crate::cache::outbound::set_outbound_cache_config(payload.clone());
+    if let Some(ref config_path) = state.config_path
+        && let Err(e) = persist_outbound_cache(config_path, &payload)
+    {
+        tracing::error!("持久化出站缓存模拟配置失败: {}", e);
+        let error = super::types::AdminErrorResponse::internal_error("持久化失败，但运行时已生效");
+        return (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!(error)),
+        )
+            .into_response();
+    }
+    tracing::info!(
+        enabled = payload.enabled,
+        inflation_percent = payload.inflation_percent,
+        rules = payload.rules.len(),
+        "出站缓存模拟配置已更新"
+    );
+
+    Json(SuccessResponse::new(if payload.enabled {
+        "模拟缓存出站已开启"
+    } else {
+        "缓存模拟配置已保存"
+    }))
+    .into_response()
+}
+
+/// 将出站缓存模拟配置写回 config.json
+fn persist_outbound_cache(
+    config_path: &std::path::Path,
+    config: &crate::cache::outbound::OutboundCacheConfig,
+) -> anyhow::Result<()> {
+    let value = serde_json::to_value(config)?;
+    persist_config_field(config_path, |json| {
+        json["outboundCacheSimulation"] = value;
+    })
+}
+
 /// GET /api/admin/config/cli-protocol
 /// 获取全局 kiro-cli 请求形态开关
 pub async fn get_cli_protocol(State(state): State<AdminState>) -> impl IntoResponse {
@@ -1015,6 +1085,44 @@ mod tests {
         assert_eq!(json["dumpKiroBody"], serde_json::Value::Bool(false));
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn test_persist_outbound_cache_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("kiro2cc_outbound_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(&path, r#"{"port": 5678, "adminPsw": "x"}"#).unwrap();
+
+        let mut cfg = crate::cache::outbound::OutboundCacheConfig {
+            enabled: true,
+            inflation_percent: 130,
+            ..Default::default()
+        };
+        cfg.rules[0].weight = 4;
+        persist_outbound_cache(&path, &cfg).unwrap();
+
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        // 其他字段保持不变
+        assert_eq!(json["port"], 5678);
+        assert_eq!(json["adminPsw"], "x");
+        assert_eq!(json["outboundCacheSimulation"]["enabled"], true);
+        assert_eq!(json["outboundCacheSimulation"]["inflationPercent"], 130);
+        assert_eq!(
+            json["outboundCacheSimulation"]["rules"][0]["readPercent"],
+            "90"
+        );
+        assert_eq!(
+            json["outboundCacheSimulation"]["rules"][0]["writePercent"],
+            "60"
+        );
+        assert_eq!(json["outboundCacheSimulation"]["rules"][0]["weight"], 4);
+
+        // 落盘内容能被 Config 读回
+        let back: crate::model::config::Config = serde_json::from_value(json).unwrap();
+        assert_eq!(back.outbound_cache_simulation, cfg);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

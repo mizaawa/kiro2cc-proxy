@@ -544,6 +544,112 @@ mod tests {
             .expect("应有 message_delta")
     }
 
+    fn outbound_plan(
+        inflation: u32,
+        read: u32,
+        write: u32,
+    ) -> Option<crate::cache::outbound::OutboundCachePlan> {
+        Some(crate::cache::outbound::OutboundCachePlan {
+            rule_index: 0,
+            inflation_percent: inflation,
+            read_percent: read,
+            write_percent: write,
+        })
+    }
+
+    #[tokio::test]
+    async fn test_outbound_cache_rewrites_client_usage_but_not_tracker() {
+        let dir =
+            std::env::temp_dir().join(format!("kiro2cc_ctx_outbound_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tracker = std::sync::Arc::new(
+            crate::model::usage::UsageTracker::load(dir.join("api_key_usage.json")).unwrap(),
+        );
+
+        // 原始口径：前缀估算 cache_read = 8000，creation = 0，总输入 10000
+        // 出站：膨胀 110% → 8800；读 90% = 7920；写 (8800-7920)*60% = 528
+        let mut ctx = StreamContext::new_with_thinking("claude-sonnet-4-6", 10_000, false)
+            .with_prefix_estimated_tokens(8_000)
+            .with_usage_tracking(
+                Some(std::sync::Arc::clone(&tracker)),
+                Some(9),
+                Some(1),
+                None,
+                None,
+            )
+            .with_outbound_cache_plan(outbound_plan(110, 90, 60));
+
+        let start = ctx.generate_initial_events();
+        let start_usage = start
+            .iter()
+            .find(|e| e.event == "message_start")
+            .map(|e| e.data["message"]["usage"].clone())
+            .expect("应有 message_start");
+        let scale = |n: i32| {
+            crate::anthropic::stream::calib::scale_for_client(n, "claude-sonnet-4-6") as i64
+        };
+        assert_eq!(
+            start_usage["cache_read_input_tokens"].as_i64(),
+            Some(scale(7_920))
+        );
+        assert_eq!(
+            start_usage["cache_creation_input_tokens"].as_i64(),
+            Some(scale(528))
+        );
+        assert_eq!(
+            start_usage["input_tokens"].as_i64(),
+            Some(scale(10_000 - 7_920 - 528))
+        );
+
+        ctx.process_kiro_event(&text_event("完成了"));
+        let usage = message_delta_usage(&ctx.generate_final_events());
+        // message_delta 与 message_start 共用同一方案
+        assert_eq!(
+            usage["cache_read_input_tokens"].as_i64(),
+            Some(scale(7_920))
+        );
+        assert_eq!(
+            usage["cache_creation_input_tokens"].as_i64(),
+            Some(scale(528))
+        );
+        assert_eq!(usage["input_tokens"].as_i64(), Some(scale(1_552)));
+        assert_eq!(
+            usage["cache_creation"]["ephemeral_5m_input_tokens"].as_i64(),
+            Some(scale(528))
+        );
+        assert_eq!(
+            usage["cache_creation"]["ephemeral_1h_input_tokens"].as_i64(),
+            Some(0)
+        );
+
+        // 本站点统计不受影响：落库仍是原始 8000 / 0
+        let page = tracker.get_records_paged(9, 1, 10, &std::collections::HashMap::new());
+        assert_eq!(page.records.len(), 1);
+        assert_eq!(page.records[0].input_tokens, 10_000);
+        assert_eq!(page.records[0].cache_read_input_tokens, Some(8_000));
+        assert_eq!(page.records[0].cache_creation_input_tokens, Some(0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_outbound_cache_disabled_keeps_original_usage() {
+        let mut ctx = StreamContext::new_with_thinking("claude-sonnet-4-6", 10_000, false)
+            .with_prefix_estimated_tokens(8_000)
+            .with_outbound_cache_plan(None);
+        let _ = ctx.generate_initial_events();
+        ctx.process_kiro_event(&text_event("完成了"));
+        let usage = message_delta_usage(&ctx.generate_final_events());
+        let scale = |n: i32| {
+            crate::anthropic::stream::calib::scale_for_client(n, "claude-sonnet-4-6") as i64
+        };
+        assert_eq!(
+            usage["cache_read_input_tokens"].as_i64(),
+            Some(scale(8_000))
+        );
+        assert_eq!(usage["cache_creation_input_tokens"].as_i64(), Some(0));
+        assert_eq!(usage["input_tokens"].as_i64(), Some(scale(2_000)));
+    }
+
     #[test]
     fn test_message_delta_usage_carries_credits() {
         let mut ctx = make_ctx("ctx-usage-credits", None);

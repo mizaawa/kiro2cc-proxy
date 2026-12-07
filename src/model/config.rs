@@ -232,6 +232,14 @@ pub struct Config {
     #[serde(default)]
     pub show_session_credits: bool,
 
+    /// 出站缓存模拟（Admin「缓存模拟」页）
+    ///
+    /// `enabled=true` 时，所有协议对客户端上报的 usage 缓存结构（cache_read /
+    /// cache_creation / input_tokens 的拆分）按这里的膨胀比例与加权规则重写；
+    /// 本站点用量统计仍记录原始值。默认关闭。见 `cache::outbound`。
+    #[serde(default)]
+    pub outbound_cache_simulation: crate::cache::outbound::OutboundCacheConfig,
+
     /// 账号保活间隔（小时）：后台任务（始终开启，无开关）会定期刷新长期闲置的账号，
     /// 让 refreshToken 保持活跃，并把轮换后的新 refreshToken 写回账号文件。
     ///
@@ -376,6 +384,7 @@ impl Default for Config {
             thinking_as_text: true,
             thinking_collapse: default_true(),
             show_session_credits: false,
+            outbound_cache_simulation: Default::default(),
             credential_keep_alive_hours: default_credential_keep_alive_hours(),
             write_chunking_max_lines: default_write_chunking_max_lines(),
             dump_kiro_body: false,
@@ -646,6 +655,27 @@ mod tests {
         assert!(config.thinking_collapse);
         let config: Config = serde_json::from_str(r#"{"thinkingCollapse": false}"#).unwrap();
         assert!(!config.thinking_collapse);
+    }
+
+    #[test]
+    fn test_outbound_cache_simulation_defaults_and_parses() {
+        let config = Config::default();
+        assert!(!config.outbound_cache_simulation.enabled);
+        assert_eq!(config.outbound_cache_simulation.inflation_percent, 100);
+        assert_eq!(config.outbound_cache_simulation.rules.len(), 1);
+
+        let config: Config = serde_json::from_str(
+            r#"{"outboundCacheSimulation": {"enabled": true, "inflationPercent": 130,
+                "rules": [{"readPercent": "50-90", "writePercent": 60, "weight": 2}]}}"#,
+        )
+        .unwrap();
+        let sim = &config.outbound_cache_simulation;
+        assert!(sim.enabled);
+        assert_eq!(sim.inflation_percent, 130);
+        assert_eq!(sim.rules[0].read_percent.to_string(), "50-90");
+        assert_eq!(sim.rules[0].write_percent.to_string(), "60");
+        assert_eq!(sim.rules[0].inflation_percent, None);
+        assert_eq!(sim.rules[0].weight, 2);
     }
 
     #[test]

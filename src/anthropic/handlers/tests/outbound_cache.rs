@@ -1,0 +1,145 @@
+// Copyright (c) 2026 Harllan He. Licensed under MIT.
+// 出站缓存模拟端到端：真实二进制帧 → create_sse_stream → Anthropic SSE
+#[cfg(test)]
+pub(crate) mod tests {
+    use futures::StreamExt;
+
+    use crate::anthropic::handlers::create_sse_stream_for_test;
+    use crate::anthropic::stream::StreamContext;
+    use crate::cache::outbound::OutboundCachePlan;
+    use crate::kiro::parser::crc::crc32;
+
+    /// 编码一个 AWS Event Stream 帧（只带 :message-type / :event-type 两个字符串头）
+    fn encode_frame(event_type: &str, payload: &serde_json::Value) -> Vec<u8> {
+        let mut headers = Vec::new();
+        for (name, value) in [(":message-type", "event"), (":event-type", event_type)] {
+            headers.push(name.len() as u8);
+            headers.extend_from_slice(name.as_bytes());
+            headers.push(7); // String
+            headers.extend_from_slice(&(value.len() as u16).to_be_bytes());
+            headers.extend_from_slice(value.as_bytes());
+        }
+        let body = serde_json::to_vec(payload).unwrap();
+        let total = (12 + headers.len() + body.len() + 4) as u32;
+        let mut buf = Vec::with_capacity(total as usize);
+        buf.extend_from_slice(&total.to_be_bytes());
+        buf.extend_from_slice(&(headers.len() as u32).to_be_bytes());
+        let prelude_crc = crc32(&buf[0..8]);
+        buf.extend_from_slice(&prelude_crc.to_be_bytes());
+        buf.extend_from_slice(&headers);
+        buf.extend_from_slice(&body);
+        let msg_crc = crc32(&buf);
+        buf.extend_from_slice(&msg_crc.to_be_bytes());
+        buf
+    }
+
+    fn upstream_body() -> Vec<u8> {
+        let mut body = encode_frame(
+            "assistantResponseEvent",
+            &serde_json::json!({ "content": "你好，缓存模拟。" }),
+        );
+        body.extend(encode_frame(
+            "meteringEvent",
+            &serde_json::json!({ "unit": "credit", "unitPlural": "credits", "usage": 0.42 }),
+        ));
+        body
+    }
+
+    /// 跑一遍代理自身的 SSE 管线，返回 (event, data) 列表
+    pub(crate) async fn run_pipeline(
+        plan: Option<OutboundCachePlan>,
+    ) -> Vec<(String, serde_json::Value)> {
+        // 原始口径：总输入 20000，前缀估算命中 15000
+        let mut ctx = StreamContext::new_with_thinking("claude-sonnet-4-6", 20_000, false)
+            .with_prefix_estimated_tokens(15_000)
+            .with_outbound_cache_plan(plan);
+        let initial = ctx.generate_initial_events();
+        let response =
+            reqwest::Response::from(http::Response::new(reqwest::Body::from(upstream_body())));
+        let stream = create_sse_stream_for_test(response, ctx, initial);
+        let chunks: Vec<_> = stream.collect().await;
+        let text: String = chunks
+            .into_iter()
+            .map(|c| String::from_utf8(c.unwrap().to_vec()).unwrap())
+            .collect();
+        text.split("\n\n")
+            .filter_map(|block| {
+                let mut event = None;
+                let mut data = None;
+                for line in block.lines() {
+                    if let Some(v) = line.strip_prefix("event: ") {
+                        event = Some(v.trim().to_string());
+                    } else if let Some(v) = line.strip_prefix("data: ") {
+                        data = serde_json::from_str(v.trim()).ok();
+                    }
+                }
+                Some((event?, data?))
+            })
+            .collect()
+    }
+
+    fn usage_of<'a>(
+        events: &'a [(String, serde_json::Value)],
+        name: &str,
+    ) -> &'a serde_json::Value {
+        let (_, data) = events.iter().find(|(e, _)| e == name).expect(name);
+        if name == "message_start" {
+            &data["message"]["usage"]
+        } else {
+            &data["usage"]
+        }
+    }
+
+    #[tokio::test]
+    async fn outbound_cache_rewrites_sse_pipeline_usage() {
+        // 方案：膨胀 120%，读 80%，写 50%
+        // 原始缓存 15000 → 膨胀 18000 → 读 14400，写 (18000-14400)*50% = 1800，普通输入 3800
+        let plan = OutboundCachePlan {
+            rule_index: 0,
+            inflation_percent: 120,
+            read_percent: 80,
+            write_percent: 50,
+        };
+        let events = run_pipeline(Some(plan)).await;
+        let scale =
+            |n: i32| crate::anthropic::stream::scale_for_client(n, "claude-sonnet-4-6") as i64;
+
+        // Anthropic SSE：message_start 与 message_delta 口径一致
+        for name in ["message_start", "message_delta"] {
+            let u = usage_of(&events, name);
+            assert_eq!(
+                u["cache_read_input_tokens"].as_i64(),
+                Some(scale(14_400)),
+                "{name}: {u}"
+            );
+            assert_eq!(
+                u["cache_creation_input_tokens"].as_i64(),
+                Some(scale(1_800)),
+                "{name}: {u}"
+            );
+            assert_eq!(
+                u["input_tokens"].as_i64(),
+                Some(scale(3_800)),
+                "{name}: {u}"
+            );
+        }
+        assert_eq!(
+            usage_of(&events, "message_delta")["credits"].as_f64(),
+            Some(0.42)
+        );
+
+        // OpenAI 端点复用同一条管线，再由 openai 层把 message_delta.usage 换算为 OpenAI usage；
+        // 换算结果见 openai::tests::outbound_cache_reaches_openai_usage
+    }
+
+    #[tokio::test]
+    async fn outbound_cache_off_keeps_pipeline_unchanged() {
+        let events = run_pipeline(None).await;
+        let scale =
+            |n: i32| crate::anthropic::stream::scale_for_client(n, "claude-sonnet-4-6") as i64;
+        let u = usage_of(&events, "message_delta");
+        assert_eq!(u["cache_read_input_tokens"].as_i64(), Some(scale(15_000)));
+        assert_eq!(u["cache_creation_input_tokens"].as_i64(), Some(0));
+        assert_eq!(u["input_tokens"].as_i64(), Some(scale(5_000)));
+    }
+}

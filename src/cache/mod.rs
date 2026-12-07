@@ -3,6 +3,7 @@
 //!
 //! - `simulation` - 三角分布与比例模式模拟（旧 cache.rs 内容）
 //! - `fingerprint` - 账号级前缀指纹追踪（替代末层兜底）
+//! - `outbound` - 出站缓存模拟：只改写对客户端上报的缓存结构，不影响本站点统计
 //!
 //! 公共 API 保持 `crate::cache::PromptCacheUsage` 路径不变。
 //!
@@ -12,6 +13,7 @@
 pub mod breakpoint;
 pub mod cache_miss_diag;
 pub mod fingerprint;
+pub mod outbound;
 pub mod simulation;
 
 pub use simulation::{

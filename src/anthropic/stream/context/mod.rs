@@ -121,6 +121,9 @@ pub struct StreamContext {
     round_metering_usage: Option<f64>,
     /// 已向 token_manager 提交的前序轮次 credits 累计和（供整轮展示汇总）
     settled_metering_total: f64,
+    /// 出站缓存模拟方案（构造时按全局配置抽取一次；None = 未开启，上报原样）。
+    /// 只改写发给客户端的 usage，UsageTracker 落库仍用原始值
+    outbound_cache_plan: Option<crate::cache::outbound::OutboundCachePlan>,
 }
 
 impl StreamContext {
@@ -178,7 +181,18 @@ impl StreamContext {
             round_identity_version: None,
             round_metering_usage: None,
             settled_metering_total: 0.0,
+            outbound_cache_plan: crate::cache::outbound::sample_outbound_plan(),
         }
+    }
+
+    /// 覆盖出站缓存模拟方案（测试用：不经全局配置，避免并行测试互相干扰）
+    #[cfg(test)]
+    pub(crate) fn with_outbound_cache_plan(
+        mut self,
+        plan: Option<crate::cache::outbound::OutboundCachePlan>,
+    ) -> Self {
+        self.outbound_cache_plan = plan;
+        self
     }
 
     /// 注入多账号 Token 管理器（用于在每轮结束或流中止时上报真实 credits 消耗，驱动保留额度保护）
@@ -416,6 +430,18 @@ impl StreamContext {
         let input = cap_input_tokens(self.input_tokens, self.input_tokens, &self.model);
         let (non_cached, cache_creation, cache_read) =
             self.derive_report_cache_usage(input, None, 0);
+        // 出站缓存模拟：与 message_delta 共用同一方案，只改写对客户端的口径
+        let (non_cached, cache_creation, cache_read) = match self.outbound_cache_plan {
+            Some(plan) => {
+                let u = plan.apply(input, cache_read, cache_creation, 0.0);
+                (
+                    u.input_tokens,
+                    u.cache_creation_input_tokens,
+                    u.cache_read_input_tokens,
+                )
+            }
+            None => (non_cached, cache_creation, cache_read),
+        };
         json!({
             "type": "message_start",
             "message": {
@@ -1235,6 +1261,49 @@ impl StreamContext {
                 )
             }
             _ => (report_cache_creation, Some(0)),
+        };
+
+        // 出站缓存模拟：落库已用原始值完成，这里只改写对客户端上报的拆分
+        let (
+            report_input,
+            report_cache_creation,
+            report_cache_read,
+            report_creation_5m,
+            report_creation_1h,
+        ) = match self.outbound_cache_plan {
+            Some(plan) => {
+                let ratio_1h = match (report_cache_creation, report_creation_1h) {
+                    (Some(c), Some(h)) if c > 0 => h as f64 / c as f64,
+                    _ => 0.0,
+                };
+                let u = plan.apply(final_input_tokens, cache_read, cache_creation, ratio_1h);
+                tracing::info!(
+                    "[outbound-cache] rule={} inflation={}% read={}% write={}% 原始(read={} creation={}) → 出站(read={} creation={} input={})",
+                    plan.rule_index + 1,
+                    plan.inflation_percent,
+                    plan.read_percent,
+                    plan.write_percent,
+                    cache_read,
+                    cache_creation,
+                    u.cache_read_input_tokens,
+                    u.cache_creation_input_tokens,
+                    u.input_tokens
+                );
+                (
+                    u.input_tokens,
+                    Some(u.cache_creation_input_tokens),
+                    Some(u.cache_read_input_tokens),
+                    Some(u.cache_creation_5m_input_tokens),
+                    Some(u.cache_creation_1h_input_tokens),
+                )
+            }
+            None => (
+                report_input,
+                report_cache_creation,
+                report_cache_read,
+                report_creation_5m,
+                report_creation_1h,
+            ),
         };
 
         events.extend(self.state_manager.generate_final_events(

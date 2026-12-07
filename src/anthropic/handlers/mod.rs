@@ -28,4 +28,6 @@ pub use post_messages::set_kiro_body_dump_enabled;
 pub use post_messages_cc::post_messages_cc;
 
 #[cfg(test)]
-mod tests;
+pub(crate) use stream::create_sse_stream_for_test;
+#[cfg(test)]
+pub(crate) mod tests;

@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Harllan He. Licensed under MIT.
 import { useState, useEffect, useMemo, useRef } from 'react'
-import {Server, Key, Settings, BarChart2, ScrollText, Boxes, Palette, Menu, MessageSquare} from 'lucide-react'
+import {Server, Key, Settings, BarChart2, ScrollText, Boxes, Palette, Menu, MessageSquare, DatabaseZap} from 'lucide-react'
 import { useQueryClient } from '@tanstack/react-query'
 import { toast } from '@/lib/toast'
 import { useTranslation } from 'react-i18next'
@@ -26,6 +26,7 @@ import { ModelListPage } from '@/components/model-list-page'
 import { PlaygroundPage } from '@/components/playground/playground-page'
 import { ChangelogPage } from '@/components/changelog-page'
 import { ThemeSettingsPage } from '@/components/theme-settings-page'
+import { CacheSimulationPage } from '@/components/cache-simulation-page'
 import { DailyDetailPage } from '@/components/daily-detail-page'
 import { exportCredentials, getCredentialBalance } from '@/api/credentials'
 import { extractErrorMessage } from '@/lib/utils'
@@ -53,7 +54,7 @@ interface DashboardProps {
 export function Dashboard({ onLogout }: DashboardProps) {
   const { t } = useTranslation()
   const { theme, toggleTheme } = useTheme()
-  const [activeTab, setActiveTab] = useState<'credentials' | 'apikeys' | 'settings' | 'logs' | 'models' | 'chat' | 'changelog' | 'theme' | 'docs'>('credentials')
+  const [activeTab, setActiveTab] = useState<'credentials' | 'apikeys' | 'settings' | 'logs' | 'models' | 'chat' | 'changelog' | 'theme' | 'cacheSim' | 'docs'>('credentials')
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(readStoredSidebarCollapsed)
   const [isDesktop, setIsDesktop] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.matchMedia('(min-width: 768px)').matches : true,
@@ -790,6 +791,7 @@ export function Dashboard({ onLogout }: DashboardProps) {
       items: [
         { key: 'logs', label: t('dashboard.navLogs'), icon: ScrollText, count: undefined, active: activeTab === 'logs', onClick: () => { setActiveTab('logs'); setDetailKeyId(null); setDetailCredentialId(null); setDailyView(null) } },
         { key: 'theme', label: t('dashboard.navTheme'), icon: Palette, count: undefined, active: activeTab === 'theme', onClick: () => { setActiveTab('theme'); setDetailKeyId(null); setDetailCredentialId(null); setDailyView(null) } },
+        { key: 'cacheSim', label: t('dashboard.navCacheSim'), icon: DatabaseZap, count: undefined, active: activeTab === 'cacheSim', onClick: () => { setActiveTab('cacheSim'); setDetailKeyId(null); setDetailCredentialId(null); setDailyView(null) } },
         { key: 'settings', label: t('dashboard.navSettings'), icon: Settings, count: undefined, active: activeTab === 'settings', onClick: () => { setActiveTab('settings'); setDetailKeyId(null); setDetailCredentialId(null); setDailyView(null) } },
       ],
     },
@@ -849,6 +851,8 @@ export function Dashboard({ onLogout }: DashboardProps) {
           <DocsPage onBack={() => setActiveTab('credentials')} />
         ) : activeTab === 'theme' ? (
           <ThemeSettingsPage />
+        ) : activeTab === 'cacheSim' ? (
+          <CacheSimulationPage />
         ) : activeTab === 'settings' ? (
           <SettingsPanel
             onOpenThemeSettings={() => {

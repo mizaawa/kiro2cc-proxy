@@ -28,6 +28,7 @@ import type {
   DailySummary,
   CredentialDaySummary,
   CredentialRangeSummary,
+  OutboundCacheConfig,
   CredentialUsageSummary,
   ThrottleLogsResponse,
   FailureLogsResponse,
@@ -215,6 +216,18 @@ export async function getShowSessionCredits(): Promise<{ enabled: boolean }> {
 // 设置会话 credits 汇总行开关
 export async function setShowSessionCredits(enabled: boolean): Promise<{ success: boolean; message: string }> {
   const { data } = await api.put<{ success: boolean; message: string }>('/config/show-session-credits', { enabled })
+  return data
+}
+
+// 获取出站缓存模拟配置
+export async function getOutboundCache(): Promise<OutboundCacheConfig> {
+  const { data } = await api.get<OutboundCacheConfig>('/config/outbound-cache')
+  return data
+}
+
+// 整体替换出站缓存模拟配置
+export async function setOutboundCache(config: OutboundCacheConfig): Promise<{ success: boolean; message: string }> {
+  const { data } = await api.put<{ success: boolean; message: string }>('/config/outbound-cache', config)
   return data
 }
 
