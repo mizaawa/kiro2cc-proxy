@@ -1,7 +1,10 @@
 // Copyright (c) 2026 Harllan He. Licensed under MIT.
 //! Exercise the same SSE body parser and protocol serializers used by the HTTP endpoints.
 use super::*;
-use crate::cache::{PromptCacheUsage, outbound::OutboundCachePlan};
+use crate::cache::{
+    PromptCacheUsage,
+    outbound::{OutboundCachePlan, OutboundCachePolicy},
+};
 
 async fn wire(events: &[(&str, Value)], converter: Box<dyn StreamConverter + Send>) -> String {
     let mut data = String::new();
@@ -134,7 +137,7 @@ async fn start_only_compaction_opt_out_and_errors() {
 fn nonstream_rewrite_reaches_chat_responses_and_compaction_once() {
     let model = "claude-sonnet-4-6";
     let config = |read, write, inflation| {
-        Some(OutboundCachePlan {
+        OutboundCachePolicy::Simulate(OutboundCachePlan {
             rule_index: 0,
             read_percent: read,
             write_percent: write,
@@ -149,13 +152,14 @@ fn nonstream_rewrite_reaches_chat_responses_and_compaction_once() {
         }
     };
     for (raw_read, raw_write, plan, expected_read, expected_write) in [
-        (500, 200, None, 500, 200),                  // simulation off
-        (500, 200, config(50, 50, 100), 350, 175),   // mixed reads and writes
-        (0, 700, config(100, 100, 100), 700, 0),     // all original cache was a write
-        (500, 200, config(0, 100, 100), 0, 700),     // outbound writes are not hits
-        (500, 200, config(100, 100, 1000), 1000, 0), // inflation clamps to total
+        (500, 200, OutboundCachePolicy::Passthrough, 500, 200), // simulation off
+        (500, 200, config(50, 50, 100), 350, 175),              // mixed reads and writes
+        (0, 700, config(100, 100, 100), 700, 0),                // all original cache was a write
+        (500, 200, config(0, 100, 100), 0, 700),                // outbound writes are not hits
+        (500, 200, config(100, 100, 1000), 1000, 0),            // inflation clamps to total
         (950, 50, config(90, 97, 140), 900, 97), // inflation saturates, must not starve creation
         (950, 50, config(0, 0, 140), 0, 0),      // enabled zero row is distinct from disabled
+        (400, 100, OutboundCachePolicy::PlainInput, 0, 0), // includes 5m and 1h writes
         (0, 0, config(100, 100, 1000), 0, 0),    // no cache to rewrite
     ] {
         let usage = PromptCacheUsage {
@@ -257,8 +261,13 @@ async fn openai_requests_reuse_committed_prefix_without_modifying_local_accounti
                 read_percent: 75,
                 write_percent: 100,
             };
-            let displayed =
-                crate::anthropic::handlers::client_usage_json(Some(plan), 100, original, model, 0);
+            let displayed = crate::anthropic::handlers::client_usage_json(
+                OutboundCachePolicy::Simulate(plan),
+                100,
+                original,
+                model,
+                0,
+            );
             let converted = chat_response::convert_non_stream(&json!({"usage":displayed}), model);
             assert_eq!(
                 converted["usage"]["prompt_tokens_details"]["cached_tokens"],

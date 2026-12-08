@@ -7,6 +7,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::cache::PromptCacheUsage;
+use crate::cache::outbound::OutboundCachePolicy;
 use crate::kiro::model::events::{Event, MeteredCache};
 use crate::model::usage::{RequestGuard, UsageTracker};
 
@@ -120,9 +121,9 @@ pub struct StreamContext {
     round_metering_usage: Option<f64>,
     /// 已向 token_manager 提交的前序轮次 credits 累计和（供整轮展示汇总）
     settled_metering_total: f64,
-    /// 出站缓存模拟方案（构造时按全局配置抽取一次；None = 未开启，上报原样）。
+    /// 出站缓存模拟方案（请求入口一次确定，Passthrough = 上报原样）。
     /// 只改写发给客户端的 usage，UsageTracker 落库仍用原始值
-    outbound_cache_plan: Option<crate::cache::outbound::OutboundCachePlan>,
+    outbound_cache_policy: OutboundCachePolicy,
 }
 
 impl StreamContext {
@@ -179,16 +180,13 @@ impl StreamContext {
             round_identity_version: None,
             round_metering_usage: None,
             settled_metering_total: 0.0,
-            outbound_cache_plan: None,
+            outbound_cache_policy: OutboundCachePolicy::Passthrough,
         }
     }
 
     /// 请求入口抽取的方案：热更新配置不影响进行中的流或桥接续流。
-    pub(crate) fn with_outbound_cache_plan(
-        mut self,
-        plan: Option<crate::cache::outbound::OutboundCachePlan>,
-    ) -> Self {
-        self.outbound_cache_plan = plan;
+    pub(crate) fn with_outbound_cache_policy(mut self, policy: OutboundCachePolicy) -> Self {
+        self.outbound_cache_policy = policy;
         self
     }
 
@@ -427,7 +425,7 @@ impl StreamContext {
         // 与末尾 message_delta 共用派生逻辑，避免 cache_* 口径不一致
         let input = cap_input_tokens(self.input_tokens, self.input_tokens, &self.model);
         let usage = outbound_usage(
-            self.outbound_cache_plan,
+            self.outbound_cache_policy,
             input,
             self.derive_report_cache_usage(input, None, 0),
             "message_start",
@@ -1232,7 +1230,7 @@ impl StreamContext {
             acc.commit();
         }
         let usage = outbound_usage(
-            self.outbound_cache_plan,
+            self.outbound_cache_policy,
             final_input_tokens,
             raw,
             "message_delta",

@@ -96,9 +96,10 @@ mod tests {
             read_percent: 80,
             write_percent: 50,
         };
-        let events =
-            crate::anthropic::handlers::tests::outbound_cache::tests::run_pipeline(Some(plan))
-                .await;
+        let events = crate::anthropic::handlers::tests::outbound_cache::tests::run_pipeline(
+            crate::cache::outbound::OutboundCachePolicy::Simulate(plan),
+        )
+        .await;
         // 与 anthropic::stream::scale_for_client 同口径（直通开关关闭时 × 0.6657 向上取整）
         let passthrough = crate::anthropic::client_token_passthrough_enabled();
         let scale = |n: i32| {

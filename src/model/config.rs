@@ -671,6 +671,7 @@ mod tests {
         .unwrap();
         let sim = &config.outbound_cache_simulation;
         assert!(sim.enabled);
+        assert!(!sim.zero_cache_on_non_stream); // legacy config without the switch
         assert_eq!(sim.inflation_percent, 130);
         assert_eq!(sim.rules[0].read_percent.to_string(), "50-90");
         assert_eq!(sim.rules[0].write_percent.to_string(), "60");

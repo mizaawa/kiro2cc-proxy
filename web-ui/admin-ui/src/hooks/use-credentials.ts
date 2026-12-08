@@ -345,8 +345,9 @@ export function useSetOutboundCache() {
   const queryClient = useQueryClient()
   return useMutation({
     mutationFn: setOutboundCache,
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['outboundCache'] })
+    onSuccess: (_response, config) => {
+      queryClient.setQueryData(['outboundCache'], config)
+      return queryClient.invalidateQueries({ queryKey: ['outboundCache'] })
     },
   })
 }

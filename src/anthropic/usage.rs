@@ -1,15 +1,19 @@
 // Copyright (c) 2026 Harllan He. Licensed under MIT.
 //! Outbound-only accounting shared by Anthropic JSON, both SSE snapshots and the OpenAI adapters.
-use crate::cache::{PromptCacheUsage, outbound::OutboundCachePlan};
+use crate::cache::{PromptCacheUsage, outbound::OutboundCachePolicy};
 use serde_json::{Value, json};
 
 pub(super) fn outbound_usage(
-    plan: Option<OutboundCachePlan>,
+    policy: OutboundCachePolicy,
     total: i32,
     raw: PromptCacheUsage,
     phase: &'static str,
 ) -> PromptCacheUsage {
-    let Some(plan) = plan else { return raw };
+    let plan = match policy {
+        OutboundCachePolicy::Passthrough => return raw,
+        OutboundCachePolicy::PlainInput => return PromptCacheUsage::uncached(total),
+        OutboundCachePolicy::Simulate(plan) => plan,
+    };
     let one_hour_share = if raw.cache_creation_input_tokens > 0 {
         f64::from(raw.cache_creation_1h_input_tokens) / f64::from(raw.cache_creation_input_tokens)
     } else {
@@ -64,6 +68,29 @@ fn scaled_usage_json(cache: PromptCacheUsage, total: i32, output: i32) -> Value 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_input_preserves_scaled_totals_and_clears_both_nonzero_tiers() {
+        let raw = PromptCacheUsage {
+            input_tokens: 17,
+            cache_read_input_tokens: 43,
+            cache_creation_input_tokens: 41,
+            cache_creation_5m_input_tokens: 22,
+            cache_creation_1h_input_tokens: 19,
+        };
+        let total = raw.total_input_tokens();
+        let plain = outbound_usage(OutboundCachePolicy::PlainInput, total, raw, "json");
+        for passthrough in [true, false] {
+            let scaled = crate::anthropic::stream::scale_for_client_with(total, passthrough);
+            let u = scaled_usage_json(plain, scaled, 7);
+            assert_eq!(u["input_tokens"], scaled);
+            assert_eq!(u["output_tokens"], 7);
+            assert_eq!(u["cache_read_input_tokens"], 0);
+            assert_eq!(u["cache_creation_input_tokens"], 0);
+            assert_eq!(u["cache_creation"]["ephemeral_5m_input_tokens"], 0);
+            assert_eq!(u["cache_creation"]["ephemeral_1h_input_tokens"], 0);
+        }
+    }
 
     #[test]
     fn scaled_wire_totals_and_creation_tiers_do_not_gain_rounding_tokens() {

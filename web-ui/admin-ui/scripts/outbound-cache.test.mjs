@@ -74,9 +74,10 @@ test('权重 3/1/2 时第三条概率为 2/6', () => {
 test('草稿与请求体互转，空膨胀转为 null，90-90 收敛为 90', () => {
   const draft = { inflationPercent: ' 120 ', rules: [rule(' 50-90 ', '70-70', '', ' 3 ')] }
   assert.equal(hasErrors(validateDraft(draft)), false)
-  const config = draftToConfig(true, draft)
+  const config = draftToConfig({ enabled: true, zeroCacheOnNonStream: true }, draft)
   assert.deepEqual(config, {
     enabled: true,
+    zeroCacheOnNonStream: true,
     inflationPercent: 120,
     rules: [{ readPercent: '50-90', writePercent: '70', inflationPercent: null, weight: 3 }],
   })
@@ -87,7 +88,7 @@ test('草稿与请求体互转，空膨胀转为 null，90-90 收敛为 90', () 
 })
 
 test('页面用到的 i18n key 在中英文件中都存在', () => {
-  const keys = ['title', 'enabled', 'inflation', 'addRule', 'colRead', 'colWrite', 'colInflation', 'colWeight', 'removeRule', 'lockedHint']
+  const keys = ['title', 'enabled', 'zeroCacheOnNonStream', 'zeroCacheOnNonStreamDesc', 'inflation', 'addRule', 'colRead', 'colWrite', 'colInflation', 'colWeight', 'removeRule', 'lockedHint']
   const errs = ['required', 'int', 'percentMax', 'rangeOrder', 'inflationMax', 'weightMin', 'weightMax']
   for (const locale of [zh, en]) {
     assert.equal(typeof locale.dashboard.navCacheSim, 'string')
@@ -95,4 +96,21 @@ test('页面用到的 i18n key 在中英文件中都存在', () => {
     for (const k of errs) assert.equal(typeof locale.outboundCache.err[k], 'string', k)
   }
   assert.deepEqual(Object.keys(zh.outboundCache), Object.keys(en.outboundCache))
+})
+
+test('saving rules keeps the independent switch; toggling it alone does not dirty the rule draft', () => {
+  const saved = { enabled: false, inflationPercent: 147, rules: [
+    { weight: 3, inflationPercent: null, writePercent: '30-60', readPercent: '10' },
+    { weight: 7, inflationPercent: 125, writePercent: '60', readPercent: '70-90' },
+  ] }
+  const draft = configToDraft(saved, () => 'id')
+  for (const zeroCacheOnNonStream of [false, true]) {
+    const toggled = { ...saved, zeroCacheOnNonStream }
+    assert.equal(isDraftDirty(draft, toggled), false)
+    assert.deepEqual(draftToConfig(toggled, draft), toggled)
+    assert.deepEqual(draftToConfig({ ...toggled, enabled: true }, { ...draft, inflationPercent: '159' }),
+      { ...toggled, enabled: true, inflationPercent: 159 })
+  }
+  // Older API responses do not have the switch.
+  assert.equal(draftToConfig(saved, draft).zeroCacheOnNonStream, false)
 })

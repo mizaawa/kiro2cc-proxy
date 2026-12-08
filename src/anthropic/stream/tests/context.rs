@@ -607,13 +607,15 @@ mod tests {
         inflation: u32,
         read: u32,
         write: u32,
-    ) -> Option<crate::cache::outbound::OutboundCachePlan> {
-        Some(crate::cache::outbound::OutboundCachePlan {
-            rule_index: 0,
-            inflation_percent: inflation,
-            read_percent: read,
-            write_percent: write,
-        })
+    ) -> crate::cache::outbound::OutboundCachePolicy {
+        crate::cache::outbound::OutboundCachePolicy::Simulate(
+            crate::cache::outbound::OutboundCachePlan {
+                rule_index: 0,
+                inflation_percent: inflation,
+                read_percent: read,
+                write_percent: write,
+            },
+        )
     }
 
     #[tokio::test]
@@ -636,7 +638,7 @@ mod tests {
                 None,
                 None,
             )
-            .with_outbound_cache_plan(outbound_plan(110, 90, 60));
+            .with_outbound_cache_policy(outbound_plan(110, 90, 60));
 
         let start = ctx.generate_initial_events();
         let start_usage = start
@@ -694,7 +696,7 @@ mod tests {
     fn test_outbound_cache_disabled_keeps_original_usage() {
         let mut ctx = StreamContext::new_with_thinking("claude-sonnet-4-6", 10_000, false)
             .with_prefix_estimated_tokens(8_000)
-            .with_outbound_cache_plan(None);
+            .with_outbound_cache_policy(crate::cache::outbound::OutboundCachePolicy::Passthrough);
         let _ = ctx.generate_initial_events();
         ctx.process_kiro_event(&text_event("完成了"));
         let usage = message_delta_usage(&ctx.generate_final_events());

@@ -546,6 +546,7 @@ export interface OutboundCacheRule {
 /** 出站缓存模拟配置（GET/PUT /config/outbound-cache） */
 export interface OutboundCacheConfig {
   enabled: boolean
+  zeroCacheOnNonStream: boolean
   inflationPercent: number
   rules: OutboundCacheRule[]
 }

@@ -52,7 +52,7 @@ pub async fn post_messages_cc(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let outbound_plan = crate::cache::outbound::sample_outbound_plan();
+    let outbound_policy = crate::cache::outbound::outbound_policy_for_request(payload.stream);
     apply_explicit_session_header(&mut payload, &headers);
 
     // 拦截 Claude Code 输入建议请求（Suggestion Mode）：不转发 Kiro，直接返回空响应。
@@ -284,7 +284,7 @@ pub async fn post_messages_cc(
             usage_tracker.clone(),
             api_key_id,
             prompt_cache_usage,
-            outbound_plan,
+            outbound_policy,
             bound_ids,
             client_ip,
             Some(Duration::from_secs(CC_STREAM_DEADLINE_SECS)),
@@ -310,7 +310,7 @@ pub async fn post_messages_cc(
             usage_tracker,
             api_key_id,
             prompt_cache_usage,
-            outbound_plan,
+            outbound_policy,
             bound_ids,
             client_ip,
             json_schema_requested,

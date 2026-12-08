@@ -1,9 +1,10 @@
 """Run against a built kiro2cc-proxy. Requires Python 3.10+ and cryptography.
 The only upstream is a loopback TLS fixture; no real accounts, hosts file or OS trust changes.
-Usage: python scripts/test_outbound_wire.py path/to/kiro2cc-proxy [wire|scheduler]
+Usage: python scripts/test_outbound_wire.py path/to/kiro2cc-proxy [wire|sync-switch|scheduler]
 """
 import base64
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 import http.server
 import json
@@ -74,7 +75,7 @@ def tool(name):
 
 
 @contextlib.contextmanager
-def fixture(exe):
+def fixture(exe, **config_overrides):
     with tempfile.TemporaryDirectory(prefix='outbound-wire-') as temp:
         root = Path(temp); tls = tls_context(root)
         class State:
@@ -115,8 +116,13 @@ def fixture(exe):
                     return self.reply({'id':body['id'], 'jsonrpc':'2.0', 'result':{'content':[{
                         'type':'text','text':json.dumps({'results':[{'title':'fixture result','url':'https://example.invalid/search'}]})}]}})
                 s.models.append(body)
+                # Hold a generation after request admission to exercise a concurrent Admin PUT.
+                if gate := getattr(s, 'gate', None):
+                    gate[0].set()
+                    if not gate[1].wait(10): return self.reply({'message':'fixture gate timeout'}, 500)
                 text = frame('assistantResponseEvent', {'content':'{"ok":true}' if mode=='schema' else 'fixture-answer'})
                 meter = frame('meteringEvent', {'usage':0.01, 'unit':'credit', 'cacheReadInputTokens':400, 'cacheCreationInputTokens':100})
+                if mode=='no_cache_metering': meter = frame('meteringEvent', {'usage':0.01, 'unit':'credit'})
                 quota = frame('ServiceQuotaExceededException', {'reason':'MONTHLY_REQUEST_COUNT'}, 'exception')
                 if mode == 'quota_stream' and account in s.rejected: data = quota
                 elif mode == 'quota_after_tool' and account in s.rejected: data = tool('lookup') + quota
@@ -150,7 +156,7 @@ def fixture(exe):
             with socket.socket() as sock: sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]
             admin=secrets.token_hex(20); proxy=f'http://127.0.0.1:{server.server_address[1]}'
             config={'adminPsw':admin,'host':'127.0.0.1','port':port,'proxyUrl':proxy,'tlsBackend':'rustls','region':'us-east-1',
-                    'clientTokenPassthrough':True,'loadBalancingMode':'priority','forwardSuggestionMode':False}
+                    'clientTokenPassthrough':True,'loadBalancingMode':'priority','forwardSuggestionMode':False, **config_overrides}
             (root/'config.json').write_text(json.dumps(config)); (root/'creds.json').write_text(json.dumps([{
                 'id':i,'priority':i,'authMethod':'social','accessToken':f'fixture-{i}','refreshToken':f'fixture-{i}',
                 'expiresAt':(dt.datetime.now(dt.timezone.utc)+dt.timedelta(days=3)).isoformat(),
@@ -170,17 +176,26 @@ def fixture(exe):
                 assert 200 <= status < 300,(path,status); return json.loads(raw) if raw else None
             s.admin=admin_call; s.request=request
             with (root/'fixture.log').open('wb') as log:
-                proc=subprocess.Popen([str(exe),'--config',str(root/'config.json'),'--credentials',str(root/'creds.json')],
-                                      cwd=root,env=env,stdout=log,stderr=subprocess.STDOUT)
-                try:
+                proc=None
+                def start():
+                    nonlocal proc
+                    proc=subprocess.Popen([str(exe),'--config',str(root/'config.json'),'--credentials',str(root/'creds.json')],
+                                          cwd=root,env=env,stdout=log,stderr=subprocess.STDOUT)
                     for _ in range(100):
                         if proc.poll() is not None: raise RuntimeError('fixture server exited')
-                        try: admin_call('changelog'); break
+                        try: admin_call('changelog'); return
                         except OSError: time.sleep(.1)
-                    else: raise RuntimeError('fixture server not ready')
+                    raise RuntimeError('fixture server not ready')
+                def stop():
+                    if proc is not None and proc.poll() is None: proc.terminate(); proc.wait(10)
+                def restart():
+                    stop(); start()
+                s.restart=restart
+                try:
+                    start()
                     key=admin_call('api-keys',{'name':'outbound fixture'}); s.key=key['key']; s.key_id=key['id']
                     s.bound=admin_call('api-keys',{'name':'bound fixture','boundCredentialIds':[1]})['key']; yield s
-                finally: proc.terminate(); proc.wait(10); server.shutdown()
+                finally: stop(); server.shutdown()
 
 
 def make_body(route, mode, stream, include_usage=True):
@@ -188,7 +203,8 @@ def make_body(route, mode, stream, include_usage=True):
     prompt = ('[SUGGESTION MODE: fixture]' if mode=='suggestion' else
               'Perform a web search for the query: wire' if mode=='direct_search' else PROMPT)
     msgs = [{'role':'user','content':prompt}]
-    body = {'model':MODEL,'stream':stream}
+    body = {'model':MODEL}
+    if stream is not None: body['stream']=stream
     if mode in ('tool','tool_result','bridge','bridge_failure','direct_search'):
         name = 'web_search' if mode in ('bridge','bridge_failure','direct_search') else 'lookup'
         fn={'name':name,'description':'fixture','parameters':{'type':'object','properties':{}}}
@@ -291,47 +307,136 @@ def check_wire(s, route, mode, stream, enabled, include=True, zero=False):
     if chat or resp:
         usage=usages[-1]; prefix='prompt' if chat else 'input'; total=usage[prefix+'_tokens']
         assert usage[prefix+'_tokens_details']['cached_tokens']==read,usage
-        assert usage['total_tokens']==total+usage['completion_tokens' if chat else 'output_tokens'] and total>=read+write,usage
+        output=usage['completion_tokens' if chat else 'output_tokens']
+        assert usage['total_tokens']==total+output and total>=read+write,usage
+        assert not any(k.startswith(('cache_creation', 'cache_write')) for k in usage),usage
     else:
         for i,u in enumerate(usages):
             r,w=u['cache_read_input_tokens'],u['cache_creation_input_tokens']; tier=u['cache_creation']
             assert tier['ephemeral_5m_input_tokens']+tier['ephemeral_1h_input_tokens']==w
             if i==len(usages)-1 or mode in ('direct_search','suggestion'): assert (r,w)==(read,write),u
-        total=u['input_tokens']+r+w
+        if zero and not stream:
+            assert (r,w,tier['ephemeral_5m_input_tokens'],tier['ephemeral_1h_input_tokens'])==(0,0,0,0),u
+        total=u['input_tokens']+r+w; output=u['output_tokens']
     assert (total==0)==(mode=='suggestion'),total
-    return total
+    return total, output
+
+
+def set_cache(s, enabled, zero_sync):
+    config={'enabled':enabled, 'zeroCacheOnNonStream':zero_sync, 'inflationPercent':100,
+            'rules':[{'readPercent':'50','writePercent':'100','inflationPercent':None,'weight':1}]}
+    s.admin('config/outbound-cache',config,'PUT')
+    return config
 
 
 def wire_suite(s, run):
-    totals={}
-    for enabled in (False,True):
-        s.admin('config/outbound-cache',{'enabled':enabled,'inflationPercent':100,'rules':[
-            {'readPercent':'50','writePercent':'100','weight':1}]},'PUT')
+    totals={}; outputs={}
+    for enabled,zero_sync in [(False,False),(True,False),(True,True),(False,True)]:
+        set_cache(s,enabled,zero_sync)
         for route in ROUTES:
             modes=['text','thinking','tool','tool_result','schema','image','direct_search','suggestion','truncated',
                    'late_error','late_exception','partial_frame','invalid_crc']
             if route==ROUTES[3]: modes+=['compact','compact_truncated']
-            if route in ROUTES[:2]: modes+=['bridge','bridge_failure']  # Native Anthropic server tool; OpenAI functions are client tools.
+            if route in ROUTES[:2]: modes+=['bridge','bridge_failure']
+            transports=[(None,True),(False,True),(True,True)]
+            if route==ROUTES[2]: transports.append((True,False))
             for mode in modes:
-                for stream,include in ([(False,True),(True,True),(True,False)] if route==ROUTES[2] else [(False,True),(True,True)]):
+                for stream,include in transports:
                     def test():
-                        total=check_wire(s,route,mode,stream,enabled,include)
-                        if total is not None:
-                            assert total==totals.setdefault((route,mode),total), 'input total changed with switch/transport'
-                    run((enabled,route,mode,'SSE' if stream else 'JSON',include),test)
+                        pair=check_wire(s,route,mode,stream,enabled,include,zero=zero_sync and not stream)
+                        if pair is not None:
+                            total,output=pair
+                            assert total==totals.setdefault((route,mode),total), 'input changed with switch/transport'
+                            assert output==outputs.setdefault((route,mode,bool(stream)),output), 'output changed with switch'
+                    run((enabled,zero_sync,route,mode,'default' if stream is None else 'SSE' if stream else 'JSON',include),test)
 
     # Disabling simulation is NOT a 0/0 split. Verify 0/0 on every wire format.
     s.admin('config/outbound-cache',{'enabled':True,'inflationPercent':140,'rules':[{'readPercent':'0','writePercent':'0','weight':1}]},'PUT')
     for route in ROUTES:
         for stream in (False,True):
             def zero():
-                assert check_wire(s,route,'text',stream,True,zero=True)==totals[(route,'text')]
+                assert check_wire(s,route,'text',stream,True,zero=True)==(totals[(route,'text')],outputs[(route,'text',stream)])
             run(('0/0',route,stream),zero)
     for route in ROUTES[:2]:
         def count():
             s.calls.clear(); status,raw,_=s.request(route+'/count_tokens',make_body(route,'text',False),s.key)
             assert status==200 and json.loads(raw)['input_tokens']>0 and not s.calls
         run(('count only',route),count)
+
+
+def sync_switch_suite(s, run):
+    # The fixture sends 400 actual reads + 100 actual writes. Matching totals on a zero-only
+    # upstream would not catch ignored config, lost prompt tokens, or rewritten local records.
+    def lifecycle(route):
+        original=set_cache(s,True,False)
+        baseline=check_wire(s,route,'text',False,True)
+        stream_baseline=check_wire(s,route,'text',True,True)
+        switched=set_cache(s,True,True)
+        for stream in (None,False,True):
+            pair=check_wire(s,route,'text',stream,True,zero=not stream)
+            assert pair==(stream_baseline if stream else baseline), (pair,baseline)
+            record=s.admin(f'api-keys/{s.key_id}/usage/records?page_size=1')['records'][0]
+            assert (record['cacheReadInputTokens'],record['cacheCreationInputTokens'])==(400,100),record
+            assert record['isStream']==bool(stream) and record['inputTokens']==pair[0],record
+        assert s.admin('config/outbound-cache')==switched
+        s.restart()
+        assert s.admin('config/outbound-cache')==switched
+        assert check_wire(s,route,'text',None,True,zero=True)==baseline
+        assert check_wire(s,route,'text',True,True)==stream_baseline
+        s.admin('config/outbound-cache',original,'PUT')
+        assert check_wire(s,route,'text',False,True)==baseline
+        # 3.6.12 payload/config without the new field must mean off, not zero hits.
+        legacy={k:v for k,v in original.items() if k!='zeroCacheOnNonStream'}
+        s.admin('config/outbound-cache',legacy,'PUT'); s.restart()
+        assert s.admin('config/outbound-cache')==original
+        assert check_wire(s,route,'text',None,True)==baseline
+    for route in ROUTES: run(('sync switch persistence/ledger/restore',route),lambda: lifecycle(route))
+
+    def hot_change(before,after,stream):
+        set_cache(s,True,before); entered=threading.Event(); resume=threading.Event()
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            s.gate=(entered,resume)
+            try:
+                result=worker.submit(check_wire,s,ROUTES[0],'text',stream,True,True,before and not stream)
+                assert entered.wait(5), 'upstream was not reached'
+                set_cache(s,True,after)
+            finally:
+                resume.set(); s.gate=None
+            prior=result.result()
+        assert check_wire(s,ROUTES[0],'text',stream,True,zero=after and not stream)==prior
+    for before,after in [(False,True),(True,False)]:
+        for stream in (False,True): run(('in flight',before,after,stream),lambda: hot_change(before,after,stream))
+
+
+def fallback_suite(exe, run):
+    # No cache counters from the upstream: exercise the actual breakpoint ledger and
+    # display scaling. A cold sync write must remain available to a later warm request.
+    for route in ROUTES:
+        with fixture(exe,promptCacheAccounting=True,promptCacheMinTokens=1,clientTokenPassthrough=False) as s:
+            def test():
+                s.mode='no_cache_metering'; set_cache(s,False,True)
+                b=make_body(route,'text',None)
+                if route in ROUTES[:2]:
+                    b['messages'][0]['content']=[{'type':'text','text':PROMPT,
+                        'cache_control':{'type':'ephemeral','ttl':'1h'}}]
+                def usage():
+                    status,raw,_=s.request(route,b,s.key); assert status==200 and visible_text(route,raw,False)=='fixture-answer'
+                    u=json.loads(raw)['usage']
+                    record=s.admin(f'api-keys/{s.key_id}/usage/records?page_size=1')['records'][0]
+                    if route in ROUTES[:2]:
+                        read=u['cache_read_input_tokens']; write=u['cache_creation_input_tokens']
+                        assert sum(u['cache_creation'].values())==write
+                        return (u['input_tokens']+read+write,u['output_tokens']),read,write,record
+                    prefix='prompt' if route==ROUTES[2] else 'input'; output='completion_tokens' if prefix=='prompt' else 'output_tokens'
+                    return (u[prefix+'_tokens'],u[output]),u[prefix+'_tokens_details']['cached_tokens'],0,record
+                cold,r,w,record=usage()
+                assert (r,w)==(0,0) and record['cacheCreationInputTokens']>0 and 0<cold[0]<record['inputTokens'],(cold,r,w,record)
+                warm,r,w,rec=usage()
+                assert warm==cold and (r,w)==(0,0) and rec['cacheReadInputTokens']>0,(warm,r,w,rec)
+                set_cache(s,False,False)
+                restored,r,w,rec=usage()
+                assert restored==cold and r>0 and w==0 and rec['cacheReadInputTokens']>0,(restored,r,w,rec)
+            run(('no upstream cache fields / cold write / warm hit / scaled display',route),test)
 
 
 def scheduler_suite(s, run):
@@ -431,7 +536,7 @@ def policy_suite(exe,run):
 
 
 if __name__=='__main__':
-    exe=Path(sys.argv[1]).resolve(strict=True); suites=sys.argv[2:] or ['wire','scheduler']
+    exe=Path(sys.argv[1]).resolve(strict=True); suites=sys.argv[2:] or ['wire','sync-switch','scheduler']
     passed=0; errors=[]
     def run(label, test):
         global passed
@@ -440,6 +545,9 @@ if __name__=='__main__':
             errors.append((label,str(e))); print('FAIL',label,repr(e)[:480],flush=True)
     if 'wire' in suites:
         with fixture(exe) as s: wire_suite(s,run)
+    if 'sync-switch' in suites:
+        with fixture(exe) as s: sync_switch_suite(s,run)
+        fallback_suite(exe,run)
     if 'scheduler' in suites:
         policy_suite(exe,run)
         for load,cli in [('priority',False),('priority',True),('balanced',False),('balanced',True)]:

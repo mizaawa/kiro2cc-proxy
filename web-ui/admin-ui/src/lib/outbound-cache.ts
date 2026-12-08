@@ -105,9 +105,13 @@ function normalizePercent(raw: string): string {
 }
 
 /** 草稿 → API 请求体（调用方须先确认无校验错误） */
-export function draftToConfig(enabled: boolean, draft: OutboundDraft): OutboundCacheConfig {
+export function draftToConfig(
+  switches: Pick<OutboundCacheConfig, 'enabled' | 'zeroCacheOnNonStream'>,
+  draft: OutboundDraft
+): OutboundCacheConfig {
   return {
-    enabled,
+    enabled: switches.enabled,
+    zeroCacheOnNonStream: switches.zeroCacheOnNonStream ?? false,
     inflationPercent: Number(draft.inflationPercent.trim()),
     rules: draft.rules.map<OutboundCacheRule>((r) => ({
       readPercent: normalizePercent(r.readPercent),
@@ -132,12 +136,17 @@ export function configToDraft(config: OutboundCacheConfig, makeId: () => string)
   }
 }
 
-/** 草稿与已保存配置是否一致（忽略 enabled 与前端 id） */
+/** 草稿与已保存配置是否一致（忽略即时开关与前端 id） */
 export function isDraftDirty(draft: OutboundDraft, saved: OutboundCacheConfig | undefined): boolean {
   if (!saved) return false
   if (hasErrors(validateDraft(draft))) return true
-  const next = draftToConfig(saved.enabled, draft)
-  return JSON.stringify(next) !== JSON.stringify(saved)
+  const next = draftToConfig(saved, draft)
+  return next.inflationPercent !== saved.inflationPercent || next.rules.length !== saved.rules.length ||
+    next.rules.some((r, i) => {
+      const other = saved.rules[i]
+      return r.readPercent !== other.readPercent || r.writePercent !== other.writePercent ||
+        r.inflationPercent !== other.inflationPercent || r.weight !== other.weight
+    })
 }
 
 /**

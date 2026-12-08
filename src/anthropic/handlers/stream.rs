@@ -5,6 +5,7 @@ use crate::anthropic::stream::{SseEvent, StreamContext};
 
 use std::convert::Infallible;
 
+use crate::cache::outbound::OutboundCachePolicy;
 use crate::kiro::model::events::Event;
 use crate::kiro::parser::decoder::EventStreamDecoder;
 use axum::{
@@ -35,7 +36,7 @@ pub(crate) async fn handle_stream_request(
     usage_tracker: Option<std::sync::Arc<crate::model::usage::UsageTracker>>,
     api_key_id: Option<u32>,
     prompt_cache_usage: crate::cache::PromptCacheUsage,
-    outbound_plan: Option<crate::cache::outbound::OutboundCachePlan>,
+    outbound_policy: OutboundCachePolicy,
     bound_ids: Vec<u64>,
     client_ip: Option<String>,
     // 上游流的全局超时；None 表示不限时（/v1 的现有行为）
@@ -133,7 +134,7 @@ pub(crate) async fn handle_stream_request(
             client_ip,
             user_agent,
         )
-        .with_outbound_cache_plan(outbound_plan)
+        .with_outbound_cache_policy(outbound_policy)
         .with_prompt_cache_usage(prompt_cache_usage)
         .with_prefix_estimated_tokens(prefix_estimated_tokens)
         .with_cache_accounting(cache_accounting)

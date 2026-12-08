@@ -551,6 +551,7 @@ pub async fn set_outbound_cache(
     crate::cache::outbound::set_outbound_cache_config(payload.clone());
     tracing::info!(
         enabled = payload.enabled,
+        zero_cache_on_non_stream = payload.zero_cache_on_non_stream,
         inflation_percent = payload.inflation_percent,
         rules = payload.rules.len(),
         "出站缓存模拟配置已更新"
@@ -1097,6 +1098,7 @@ mod tests {
 
         let mut cfg = crate::cache::outbound::OutboundCacheConfig {
             enabled: true,
+            zero_cache_on_non_stream: true,
             inflation_percent: 130,
             ..Default::default()
         };
@@ -1109,6 +1111,10 @@ mod tests {
         assert_eq!(json["port"], 5678);
         assert_eq!(json["adminPsw"], "x");
         assert_eq!(json["outboundCacheSimulation"]["enabled"], true);
+        assert_eq!(
+            json["outboundCacheSimulation"]["zeroCacheOnNonStream"],
+            true
+        );
         assert_eq!(json["outboundCacheSimulation"]["inflationPercent"], 130);
         assert_eq!(
             json["outboundCacheSimulation"]["rules"][0]["readPercent"],

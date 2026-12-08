@@ -5,7 +5,8 @@
 //! `/v1/chat/completions`、`/v1/responses`）对客户端上报的 usage 缓存结构按本模块重写；
 //! 本站点的用量落库（UsageTracker）仍使用重写前的原始值，不受影响。
 //!
-//! 每个请求按权重抽中一条规则，并在规则给出的范围内取一次读取 / 写入比例（[`OutboundCachePlan`]），
+//! 同步零缓存开关独立于加权模拟：只在非流式响应中把全部输入计为普通输入。
+//! 否则，开启模拟时每个请求按权重抽中一条规则，并在规则给出的范围内取一次读取 / 写入比例（[`OutboundCachePlan`]），
 //! 同一请求的 message_start 与 message_delta 共用这份抽样结果，避免两处口径不一致。
 //!
 //! 换算（`C` = 原有链路得出的缓存总量 cache_read + cache_creation，`T` = 总输入）：
@@ -154,6 +155,9 @@ pub struct OutboundCacheConfig {
     /// 是否开启模拟缓存出站，默认 false
     #[serde(default)]
     pub enabled: bool,
+    /// 非流式下游响应仅上报普通输入/输出；独立于 enabled，默认关闭
+    #[serde(default)]
+    pub zero_cache_on_non_stream: bool,
     /// 全局缓存膨胀比例（%），默认 100（不膨胀）
     #[serde(default = "default_inflation_percent")]
     pub inflation_percent: u32,
@@ -174,6 +178,7 @@ impl Default for OutboundCacheConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            zero_cache_on_non_stream: false,
             inflation_percent: DEFAULT_INFLATION_PERCENT,
             rules: default_rules(),
         }
@@ -216,8 +221,19 @@ impl OutboundCacheConfig {
         Ok(())
     }
 
+    /// Snapshot the client's transport and settings together, before any upstream work.
+    fn policy_for(&self, client_stream: bool) -> OutboundCachePolicy {
+        if self.zero_cache_on_non_stream && !client_stream {
+            OutboundCachePolicy::PlainInput
+        } else if let Some(plan) = self.sample_plan() {
+            OutboundCachePolicy::Simulate(plan)
+        } else {
+            OutboundCachePolicy::Passthrough
+        }
+    }
+
     /// 按权重抽一条规则并定下本次请求的比例；未开启或配置无效时返回 None（不改写）
-    pub fn sample_plan(&self) -> Option<OutboundCachePlan> {
+    fn sample_plan(&self) -> Option<OutboundCachePlan> {
         if !self.enabled || self.rules.is_empty() {
             return None;
         }
@@ -244,6 +260,14 @@ impl OutboundCacheConfig {
             write_percent: rule.write_percent.sample(),
         })
     }
+}
+
+/// Per-request policy for client-visible usage only; never used for cache commits or billing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutboundCachePolicy {
+    Passthrough,
+    PlainInput,
+    Simulate(OutboundCachePlan),
 }
 
 /// 单个请求抽中的出站缓存方案（比例已在范围内取定）
@@ -304,9 +328,9 @@ pub fn outbound_cache_config() -> OutboundCacheConfig {
     OUTBOUND_CACHE.read().clone()
 }
 
-/// 为一个新请求抽取出站方案；未开启时返回 None
-pub fn sample_outbound_plan() -> Option<OutboundCachePlan> {
-    OUTBOUND_CACHE.read().sample_plan()
+/// 为一个新请求确定出站策略；后续热切换不改变该请求的统计。
+pub fn outbound_policy_for_request(client_stream: bool) -> OutboundCachePolicy {
+    OUTBOUND_CACHE.read().policy_for(client_stream)
 }
 
 #[cfg(test)]
@@ -376,6 +400,7 @@ mod tests {
     fn default_config_matches_spec() {
         let cfg = OutboundCacheConfig::default();
         assert!(!cfg.enabled);
+        assert!(!cfg.zero_cache_on_non_stream);
         assert_eq!(cfg.inflation_percent, 100);
         assert_eq!(cfg.rules, vec![rule("90", "60", None, 1)]);
         // 缺省字段反序列化同样落到默认值
@@ -387,6 +412,7 @@ mod tests {
     fn config_json_shape_is_camel_case() {
         let cfg = OutboundCacheConfig {
             enabled: true,
+            zero_cache_on_non_stream: true,
             inflation_percent: 120,
             rules: vec![rule("50-90", "60", Some(150), 3)],
         };
@@ -395,6 +421,7 @@ mod tests {
             json,
             serde_json::json!({
                 "enabled": true,
+                "zeroCacheOnNonStream": true,
                 "inflationPercent": 120,
                 "rules": [{
                     "readPercent": "50-90",
@@ -512,9 +539,29 @@ mod tests {
     }
 
     #[test]
+    fn nonstream_override_takes_priority_without_changing_streams() {
+        for enabled in [false, true] {
+            let mut cfg = OutboundCacheConfig {
+                enabled,
+                ..Default::default()
+            };
+            let original = cfg.policy_for(true);
+            assert_eq!(
+                matches!(original, OutboundCachePolicy::Simulate(_)),
+                enabled
+            );
+            assert_eq!(cfg.policy_for(false), original);
+            cfg.zero_cache_on_non_stream = true;
+            assert_eq!(cfg.policy_for(false), OutboundCachePolicy::PlainInput);
+            assert_eq!(cfg.policy_for(true), original);
+        }
+    }
+
+    #[test]
     fn sample_plan_uses_rule_inflation_over_global() {
         let cfg = OutboundCacheConfig {
             enabled: true,
+            zero_cache_on_non_stream: false,
             inflation_percent: 120,
             rules: vec![rule("80", "50", Some(200), 1)],
         };
@@ -534,6 +581,7 @@ mod tests {
         // 权重 3:1:2，规则 3 的概率应为 2/6
         let cfg = OutboundCacheConfig {
             enabled: true,
+            zero_cache_on_non_stream: false,
             inflation_percent: 100,
             rules: vec![
                 rule("10", "10", None, 3),

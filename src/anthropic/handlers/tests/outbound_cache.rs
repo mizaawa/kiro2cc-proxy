@@ -6,7 +6,7 @@ pub(crate) mod tests {
 
     use crate::anthropic::handlers::create_sse_stream_for_test;
     use crate::anthropic::stream::StreamContext;
-    use crate::cache::outbound::OutboundCachePlan;
+    use crate::cache::outbound::{OutboundCachePlan, OutboundCachePolicy};
     use crate::kiro::parser::crc::crc32;
 
     /// 编码一个 AWS Event Stream 帧（只带 :message-type / :event-type 两个字符串头）
@@ -47,12 +47,12 @@ pub(crate) mod tests {
 
     /// 跑一遍代理自身的 SSE 管线，返回 (event, data) 列表
     pub(crate) async fn run_pipeline(
-        plan: Option<OutboundCachePlan>,
+        policy: OutboundCachePolicy,
     ) -> Vec<(String, serde_json::Value)> {
         // 原始口径：总输入 20000，前缀估算命中 15000
         let ctx = StreamContext::new_with_thinking("claude-sonnet-4-6", 20_000, false)
             .with_prefix_estimated_tokens(15_000)
-            .with_outbound_cache_plan(plan);
+            .with_outbound_cache_policy(policy);
         collect_pipeline(ctx, upstream_body()).await
     }
 
@@ -67,7 +67,7 @@ pub(crate) mod tests {
         };
         let ctx = StreamContext::new_with_thinking("claude-opus-5-5", 20_000, false)
             .with_prefix_estimated_tokens(19_800)
-            .with_outbound_cache_plan(Some(plan));
+            .with_outbound_cache_policy(OutboundCachePolicy::Simulate(plan));
         let mut body = encode_frame(
             "assistantResponseEvent",
             &serde_json::json!({"content":"hello world"}),
@@ -130,7 +130,7 @@ pub(crate) mod tests {
             read_percent: 80,
             write_percent: 50,
         };
-        let events = run_pipeline(Some(plan)).await;
+        let events = run_pipeline(OutboundCachePolicy::Simulate(plan)).await;
         let scale =
             |n: i32| crate::anthropic::stream::scale_for_client(n, "claude-sonnet-4-6") as i64;
 
@@ -177,7 +177,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn outbound_cache_off_keeps_pipeline_unchanged() {
-        let events = run_pipeline(None).await;
+        let events = run_pipeline(OutboundCachePolicy::Passthrough).await;
         let scale =
             |n: i32| crate::anthropic::stream::scale_for_client(n, "claude-sonnet-4-6") as i64;
         let u = usage_of(&events, "message_delta");

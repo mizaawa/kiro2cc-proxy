@@ -69,6 +69,14 @@ const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub fn build_release_notes() -> Vec<ReleaseNote> {
     let mut notes = vec![
         ReleaseNote {
+            version: "3.6.13".to_string(),
+            is_latest: false,
+            groups: vec![feat_group(vec![Bilingual::new(
+                "缓存模拟 → 全局配置新增「同步请求不计缓存」。开启后，省略 stream 或指定 stream: false 的 Messages、Claude Code、Chat Completions 和 Responses 请求仅上报普通输入与输出，缓存读取及写入为 0。总输入和输出不变；流式响应、上游缓存和本站用量记录不受影响。默认关闭，可独立于主模拟开关热切换。",
+                "New ‘Report zero cache on non-streaming requests’ switch under Cache Simulation → Global. With stream omitted or false, Messages, Claude Code, Chat Completions and Responses report only plain input and output, preserving token totals. Streaming responses, upstream caching and local usage records are unchanged. Defaults to off and can be toggled independently for new requests.",
+            )])],
+        },
+        ReleaseNote {
             version: "3.6.12".to_string(),
             is_latest: false,
             groups: vec![fix_group(vec![

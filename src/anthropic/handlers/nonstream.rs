@@ -3,6 +3,7 @@
 
 use crate::anthropic::types::ErrorResponse;
 
+use crate::cache::outbound::OutboundCachePolicy;
 use crate::kiro::model::events::{Event, MeteredCache, ReasoningContentEvent};
 use crate::kiro::model::requests::conversation::ConversationState;
 use crate::kiro::parser::decoder::EventStreamDecoder;
@@ -229,14 +230,14 @@ pub(crate) fn non_stream_bridge_step(
 
 /// JSON and streaming responses share the same outbound split, display scaling and TTL fields.
 pub(crate) fn client_usage_json(
-    plan: Option<crate::cache::outbound::OutboundCachePlan>,
+    policy: OutboundCachePolicy,
     total: i32,
     raw: crate::cache::PromptCacheUsage,
     model: &str,
     output: i32,
 ) -> serde_json::Value {
     super::super::usage::usage_json(
-        super::super::usage::outbound_usage(plan, total, raw, "json"),
+        super::super::usage::outbound_usage(policy, total, raw, "json"),
         model,
         output,
     )
@@ -265,7 +266,7 @@ pub(crate) async fn handle_non_stream_request(
     usage_tracker: Option<std::sync::Arc<crate::model::usage::UsageTracker>>,
     api_key_id: Option<u32>,
     prompt_cache_usage: crate::cache::PromptCacheUsage,
-    outbound_plan: Option<crate::cache::outbound::OutboundCachePlan>,
+    outbound_policy: OutboundCachePolicy,
     bound_ids: Vec<u64>,
     client_ip: Option<String>,
     json_schema_requested: bool,
@@ -777,7 +778,7 @@ pub(crate) async fn handle_non_stream_request(
     let final_usage = resolve_usage(prefix_estimated);
     // Under simulation use the same pre-credit prefix estimate as SSE. Metering/ledger still
     // take priority. Credit inference remains local; with simulation off preserve existing behavior.
-    let client_usage = if outbound_plan.is_some() {
+    let client_usage = if matches!(outbound_policy, OutboundCachePolicy::Simulate(_)) {
         resolve_usage(Some(prefix_estimated_tokens))
     } else {
         final_usage
@@ -845,7 +846,7 @@ pub(crate) async fn handle_non_stream_request(
         // content 构建前已分离 thinking，且 estimate_output_tokens 只累加 text 与
         // tool_use.input（thinking 块的字段名是 "thinking"，不参与统计），
         // 因此 output_tokens 就是可见输出，直接上报真值，不再套 min(380) 上限。
-        "usage": client_usage_json(outbound_plan, final_input_tokens, client_usage, model, output_tokens)
+        "usage": client_usage_json(outbound_policy, final_input_tokens, client_usage, model, output_tokens)
     });
 
     (StatusCode::OK, Json(response_body)).into_response()
@@ -856,7 +857,7 @@ mod native_tests {
     use super::*;
 
     #[test]
-    fn test_apply_outbound_cache_plan_rewrites_split() {
+    fn test_apply_outbound_cache_policy_rewrites_split() {
         let usage = crate::cache::PromptCacheUsage {
             input_tokens: 2_000,
             cache_creation_input_tokens: 1_000,
@@ -871,7 +872,12 @@ mod native_tests {
             read_percent: 50,
             write_percent: 50,
         };
-        let u = super::super::super::usage::outbound_usage(Some(plan), 10_000, usage, "json");
+        let u = super::super::super::usage::outbound_usage(
+            OutboundCachePolicy::Simulate(plan),
+            10_000,
+            usage,
+            "json",
+        );
         assert_eq!(
             (
                 u.input_tokens,
@@ -888,7 +894,12 @@ mod native_tests {
             (1_500, 500)
         );
         assert_eq!(
-            super::super::super::usage::outbound_usage(None, 10_000, usage, "json"),
+            super::super::super::usage::outbound_usage(
+                OutboundCachePolicy::Passthrough,
+                10_000,
+                usage,
+                "json"
+            ),
             usage
         );
     }

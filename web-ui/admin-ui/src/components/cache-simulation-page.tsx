@@ -56,8 +56,10 @@ export function CacheSimulationPage() {
   const invalid = hasErrors(errors)
   const dirty = isDraftDirty(draft, data)
   const probabilities = useMemo(() => ruleProbabilities(draft.rules), [draft.rules])
-  // 开启出站模拟后，下方配置一律锁定（需先关闭才能修改）
-  const locked = enabled || isLoading || isError || isSaving
+  // 只锁膨胀和规则。同步零缓存是独立的即时开关。
+  const unavailable = !data || isLoading || isError || isSaving
+  const locked = enabled || unavailable
+  const zeroCacheOnNonStream = data?.zeroCacheOnNonStream ?? false
 
   const errText = (e: FieldError | undefined) => (e ? t(`outboundCache.err.${e}`) : undefined)
 
@@ -80,7 +82,7 @@ export function CacheSimulationPage() {
       toast.error(t('outboundCache.fixErrors'))
       return
     }
-    save(draftToConfig(nextEnabled, draft), {
+    save(draftToConfig({ enabled: nextEnabled, zeroCacheOnNonStream }, draft), {
       onSuccess: (d) => {
         toast.success(d.message)
         setTouched(false)
@@ -89,21 +91,17 @@ export function CacheSimulationPage() {
     })
   }
 
-  // 开关：开启时连同当前草稿一起保存（未保存的修改随之生效）；关闭只改开关
-  const toggleEnabled = () => {
+  // 即时开关只提交已保存的规则；未保存的草稿（包括校验错误）仍留在表单。
+  const setSwitch = (key: 'enabled' | 'zeroCacheOnNonStream', value: boolean) => {
     if (!data) return
-    if (enabled) {
-      save(
-        { ...data, enabled: false },
-        {
-          onSuccess: (d) => toast.success(d.message),
-          onError: (e) => toast.error(extractErrorMessage(e)),
-        }
-      )
-    } else {
-      submit(true)
-    }
+    save({ ...data, [key]: value }, {
+      onSuccess: (d) => toast.success(d.message),
+      onError: (e) => toast.error(extractErrorMessage(e)),
+    })
   }
+
+  // 开启主模拟开关时沿用原行为，连同当前规则草稿一起保存。
+  const toggleEnabled = () => enabled ? setSwitch('enabled', false) : submit(true)
 
   const switchDesc = isError
     ? t('common.loadFailed')
@@ -150,7 +148,7 @@ export function CacheSimulationPage() {
             <Sw
               label={t('outboundCache.enabled')}
               on={enabled}
-              disabled={isLoading || isError || isSaving || (!enabled && invalid)}
+              disabled={unavailable || (!enabled && invalid)}
               onToggle={toggleEnabled}
             />
           </Row>
@@ -176,6 +174,14 @@ export function CacheSimulationPage() {
               />
               {errors.inflationPercent && <p className={FIELD_ERR}>{errText(errors.inflationPercent)}</p>}
             </div>
+          </Row>
+          <Row label={t('outboundCache.zeroCacheOnNonStream')} desc={t('outboundCache.zeroCacheOnNonStreamDesc')}>
+            <Sw
+              label={t('outboundCache.zeroCacheOnNonStream')}
+              on={zeroCacheOnNonStream}
+              disabled={unavailable}
+              onToggle={() => setSwitch('zeroCacheOnNonStream', !zeroCacheOnNonStream)}
+            />
           </Row>
         </Section>
 
