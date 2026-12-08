@@ -7,7 +7,7 @@ mod tests {
         BridgeContext, BridgePhase, BridgeRoundOutcome, BridgeState, PendingSearch,
         body_dummy_bytes, bridge_execute_round, bridge_handle_event, build_bridge_context,
         build_continuation_request, build_search_tool_result, build_web_search_result_block,
-        flush_unpaired_search_blocks, harvest_bridge_round,
+        harvest_bridge_round,
     };
     use super::super::error::{format_prompt_too_long, map_provider_error_with_context};
     use super::super::models::{

@@ -303,7 +303,7 @@ export function AccountRow({
           className={`inline-flex h-5 items-center gap-[5px] whitespace-nowrap rounded-[6px] border px-[7px] text-[11px] font-semibold ${visual.tagClass}`}
         >
           <span aria-hidden="true" className={`size-[5px] flex-none rounded-full ${visual.pipClass}`} />
-          {t(visual.labelKey)}
+          {credential.cooldownSeconds ? t('credentials.accountCooldown', { seconds: credential.cooldownSeconds }) : t(visual.labelKey)}
         </span>
       </td>
       {/* 套餐（设计稿 .plan）：外形取设计稿中性徽标，文字色沿用既有 getSubscriptionColor 分级 */}

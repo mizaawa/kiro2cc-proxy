@@ -33,6 +33,10 @@ pub(crate) struct CredentialEntry {
     pub(crate) last_throttled_wall: Option<DateTime<Utc>>,
     /// 最后一次 token 刷新时间（用于冷却期控制）
     pub(crate) last_refreshed_at: Option<Instant>,
+    /// Confirmed account-level throttling. Never persists across identity changes.
+    pub(crate) cooldown_until: Option<Instant>,
+    /// Transient network/5xx backoff is NOT a quota or upstream 429.
+    pub(crate) unreachable_until: Option<Instant>,
     /// 轮转偏移量：429 时 +1，成功时清零；选择账号时优先选 bias 最小的
     pub(crate) rotation_bias: u32,
     /// 被判定额度用尽或触达保留底线的时间（UTC，持久化），用于跨自然月后自动恢复
@@ -47,6 +51,32 @@ pub(crate) struct CredentialEntry {
 }
 
 impl CredentialEntry {
+    pub(crate) fn routable(&self) -> bool {
+        !self.disabled
+            && !self.cooling_down()
+            && !self
+                .unreachable_until
+                .is_some_and(|until| until > Instant::now())
+    }
+
+    pub(crate) fn cooling_down(&self) -> bool {
+        self.cooldown_until
+            .is_some_and(|until| until > Instant::now())
+    }
+
+    pub(crate) fn mark_quota_exhausted(
+        &mut self,
+        now: DateTime<Utc>,
+        reset_at: Option<DateTime<Utc>>,
+    ) {
+        self.disabled = true;
+        self.disabled_reason = Some(DisabledReason::QuotaExceeded);
+        self.last_used_at = Some(now.to_rfc3339());
+        self.quota_exhausted_at = Some(now);
+        self.quota_reset_at = reset_at;
+        self.failure_count = super::types::MAX_FAILURES_PER_CREDENTIAL;
+    }
+
     /// 清除账号的禁用态及关联的额度耗尽/保留底线元数据
     pub(crate) fn clear_quota_disable(&mut self) {
         self.disabled = false;

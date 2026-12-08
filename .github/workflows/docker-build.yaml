@@ -104,6 +104,7 @@ jobs:
               --output type=image,name=ghcr.io/${{ env.IMAGE_OWNER }}/kiro2cc-proxy,push-by-digest=true,name-canonical=true,push=true \
               --cache-from type=gha,scope=${{ matrix.platform }} \
               --cache-to type=gha,mode=max,scope=${{ matrix.platform }} \
+              --label org.opencontainers.image.revision=${{ github.sha }} \
               --label org.opencontainers.image.source=https://github.com/${{ github.repository }} \
               --label org.opencontainers.image.description="kiro2cc-proxy Docker Image" \
               --metadata-file /tmp/metadata.json \

@@ -50,6 +50,12 @@ impl StreamContext {
     /// 用于给客户端返回明确的错误信号以触发重试或提示压缩上下文，
     /// 而非静默返回空的 end_turn（客户端会表现为卡住/工具不执行）。
     pub fn is_empty_response(&self) -> bool {
+        if matches!(
+            self.state_manager.get_stop_reason().as_str(),
+            "max_tokens" | "model_context_window_exceeded"
+        ) {
+            return false;
+        }
         let no_tool_use = !self.state_manager.has_tool_use();
         let thinking_empty = self.thinking_buffer.trim().is_empty();
         // 在 cl100k 单 token 最长 128 字节的前提下，超过 30 × 128 字节必然 ≥ 31 token，不可能是近似空响应

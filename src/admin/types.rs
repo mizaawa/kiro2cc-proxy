@@ -88,6 +88,8 @@ pub struct CredentialStatusItem {
     pub health_status: crate::kiro::token_manager::HealthStatus,
     /// 最近 7 天限流次数（429 响应，滚动 7×24 小时窗口）
     pub throttle_count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cooldown_seconds: Option<u64>,
     /// 禁用原因（None = 未禁用；QuotaExceeded 时前端显示「额度已用尽」而非通用「已禁用」）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disabled_reason: Option<crate::kiro::token_manager::DisabledReason>,
@@ -230,6 +232,7 @@ mod tests {
             reserve_credits: None,
             health_status: crate::kiro::token_manager::HealthStatus::Healthy,
             throttle_count: 0,
+            cooldown_seconds: None,
             disabled_reason: None,
             created_at: None,
             model_count: None,

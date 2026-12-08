@@ -63,7 +63,7 @@ pub struct McpError {
 #[allow(dead_code)]
 pub struct McpResult {
     pub content: Vec<McpContent>,
-    #[serde(rename = "isError")]
+    #[serde(default, rename = "isError")]
     pub is_error: bool,
 }
 
@@ -243,12 +243,14 @@ fn search_result_content(search_results: &Option<WebSearchResults>) -> Vec<serde
 
 fn search_usage(model: &str, input: i32, output: i32) -> serde_json::Value {
     // MCP 直查没有模型前缀缓存；只报普通输入，不凭空模拟命中。
-    json!({
-        "input_tokens": crate::anthropic::stream::scale_for_client(input, model),
-        "output_tokens": output,
-        "cache_creation_input_tokens": 0,
-        "cache_read_input_tokens": 0,
-    })
+    super::usage::usage_json(
+        crate::cache::PromptCacheUsage {
+            input_tokens: input,
+            ..Default::default()
+        },
+        model,
+        output,
+    )
 }
 
 fn search_output_tokens(summary: &str) -> i32 {
@@ -436,9 +438,7 @@ fn generate_websearch_events(
                 "stop_reason": "end_turn",
                 "stop_sequence": null
             },
-            "usage": {
-                "output_tokens": output_tokens
-            }
+            "usage": search_usage(model, input_tokens, output_tokens)
         }),
     ));
 
@@ -510,8 +510,11 @@ pub async fn handle_websearch_request(
     let search_results = match call_mcp_api(&provider, &mcp_request, bound_ids).await {
         Ok(response) => parse_search_results(&response),
         Err(e) => {
-            tracing::warn!("MCP API 调用失败: {}", e);
-            None
+            return super::handlers::map_provider_error_with_context(
+                e,
+                &payload.model,
+                input_tokens,
+            );
         }
     };
 
@@ -749,6 +752,12 @@ mod tests {
                 .chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
         );
+    }
+
+    #[test]
+    fn missing_mcp_tool_error_flag_defaults_to_success() {
+        let result: McpResult = serde_json::from_value(serde_json::json!({"content":[]})).unwrap();
+        assert!(!result.is_error);
     }
 
     #[test]

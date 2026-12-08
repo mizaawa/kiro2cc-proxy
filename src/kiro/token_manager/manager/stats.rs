@@ -300,6 +300,10 @@ impl MultiTokenManager {
             return HealthStatus::Disabled;
         }
 
+        if !entry.routable() {
+            return HealthStatus::Degraded;
+        }
+
         // 认证失败（401/403）是严重问题，直接根据次数判断
         if entry.failure_count >= 3 {
             return HealthStatus::Unhealthy;

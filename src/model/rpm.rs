@@ -128,18 +128,23 @@ impl RpmTracker {
         }
     }
 
-    /// 记录账号维度的请求（在 provider 成功调用后调用）
-    pub fn record_credential(&self, credential_id: u64) {
-        let now_secs = SystemTime::now()
+    /// Reserve an outbound attempt atomically, including failed attempts. No
+    /// success-time increment: concurrent in-flight requests already own slots.
+    pub fn try_record_credential(&self, id: u64, max_rpm: u32) -> bool {
+        let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
         let mut inner = self.inner.lock().unwrap();
-        inner
+        let queue = inner
             .by_credential
-            .entry(credential_id)
-            .or_insert_with(TimestampQueue::new)
-            .record(now_secs);
+            .entry(id)
+            .or_insert_with(TimestampQueue::new);
+        if max_rpm > 0 && queue.count(now) >= u64::from(max_rpm) {
+            return false;
+        }
+        queue.record(now);
+        true
     }
 
     /// 计算指定账号在 RPM 满时，最快多久后会有一个 slot 释放
@@ -244,5 +249,27 @@ mod tests {
 
         // 当 now_secs 推进到 now_secs + 123 时，所有数据均应过期（最后一次记录在 1062）
         assert_eq!(queue.count(now_secs + 123), 0);
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    #[test]
+    fn concurrent_senders_cannot_claim_the_same_rpm_slot() {
+        let tracker = super::RpmTracker::new();
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| tracker.try_record_credential(1, 2)))
+                .collect();
+            assert_eq!(
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap())
+                    .filter(|ok| *ok)
+                    .count(),
+                2
+            );
+        });
+        assert!(tracker.try_record_credential(2, 1));
     }
 }

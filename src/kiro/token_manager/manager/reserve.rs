@@ -241,6 +241,8 @@ impl MultiTokenManager {
         entry: &mut CredentialEntry,
         snapshots: &mut HashMap<u64, AccountBalanceSnapshot>,
     ) -> bool {
+        entry.cooldown_until = None;
+        entry.unreachable_until = None;
         entry.identity_version = entry.identity_version.saturating_add(1);
         snapshots.remove(&entry.id);
         if entry.disabled && entry.disabled_reason == Some(DisabledReason::QuotaLimitReached) {
@@ -336,9 +338,10 @@ impl MultiTokenManager {
         let current_usage = usage.current_usage();
         let next_reset_at = usage.resolved_next_date_reset();
 
-        let installed = {
-            let entries = self.entries.lock();
-            let Some(entry) = entries.iter().find(|e| e.id == id) else {
+        let mut exhausted = false;
+        {
+            let mut entries = self.entries.lock();
+            let Some(entry) = entries.iter_mut().find(|e| e.id == id) else {
                 return;
             };
             if entry.identity_version != expected_identity_version {
@@ -395,10 +398,37 @@ impl MultiTokenManager {
                     snapshot_seq: new_seq,
                 },
             );
-            true
-        };
-
-        if installed {
+            let overage_off = usage.overage_configuration.as_ref().is_some_and(|o| {
+                let disabled = o
+                    .overage_status
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("DISABLED"));
+                let enabled = o
+                    .overage_status
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("ENABLED"));
+                !enabled
+                    && o.overage_enabled != Some(true)
+                    && (disabled || o.overage_enabled == Some(false))
+            });
+            if !entry.disabled
+                && !entry.credentials.has_reserve_limit()
+                && overage_off
+                && usage_limit > 0.0
+                && current_usage >= usage_limit
+            {
+                // Only the upstream's confirmed usage, including active trials/bonuses;
+                // a missing breakdown, unknown overage state or local estimate is not proof.
+                entry.mark_quota_exhausted(
+                    now_utc,
+                    effective_quota_reset_at(next_reset_at, now_utc),
+                );
+                exhausted = true;
+            }
+        }
+        if exhausted {
+            self.save_stats();
+        } else {
             self.evaluate_reserve_for(id);
         }
     }

@@ -34,26 +34,17 @@ use super::sse::{SseItem, SseParser};
 /// 两种协议的流式转换器共享的形状，让 SSE 包装逻辑只写一遍
 trait StreamConverter {
     fn on_event(&mut self, name: &str, data: &Value) -> Vec<String>;
-    fn finish(&mut self) -> Vec<String>;
 }
 
 impl StreamConverter for ChatStreamConverter {
     fn on_event(&mut self, name: &str, data: &Value) -> Vec<String> {
         ChatStreamConverter::on_event(self, name, data)
     }
-
-    fn finish(&mut self) -> Vec<String> {
-        ChatStreamConverter::finish(self)
-    }
 }
 
 impl StreamConverter for ResponsesStreamConverter {
     fn on_event(&mut self, name: &str, data: &Value) -> Vec<String> {
         ResponsesStreamConverter::on_event(self, name, data)
-    }
-
-    fn finish(&mut self) -> Vec<String> {
-        ResponsesStreamConverter::finish(self)
     }
 }
 
@@ -240,7 +231,14 @@ async fn forward_and_wrap(
 
     if !status.is_success() {
         let bytes = read_body(upstream_body).await;
-        return (status, Json(error::convert_error_body(status, &bytes))).into_response();
+        let mut response =
+            (status, Json(error::convert_error_body(status, &bytes))).into_response();
+        if let Some(delay) = parts.headers.get(header::RETRY_AFTER) {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, delay.clone());
+        }
+        return response;
     }
 
     if stream {
@@ -328,6 +326,10 @@ async fn read_body(body: Body) -> Bytes {
     }
 }
 
+fn interrupted(converter: &mut dyn StreamConverter) -> Vec<String> {
+    converter.on_event("error", &json!({"error": {"type": "overloaded_error", "message": "Upstream stream ended before message_stop. Please retry."}}))
+}
+
 /// 把 Anthropic SSE 流包装为 OpenAI SSE 流（具体帧格式由 `converter` 决定）
 fn stream_openai_response(body: Body, converter: Box<dyn StreamConverter + Send>) -> Response {
     let parser = SseParser::new();
@@ -361,18 +363,7 @@ fn stream_openai_response(body: Body, converter: Box<dyn StreamConverter + Send>
                     // 传输层中断：下发错误帧收尾，不能伪装成正常结束
                     tracing::warn!(error = %e, "读取下游 SSE 流中断，已下发错误帧终止");
                     let mut buf = String::new();
-                    for frame in converter.on_event(
-                            "error",
-                            &json!({
-                                "type": "error",
-                                "error": {
-                                    "type": "overloaded_error",
-                                    "message": "Upstream connection was interrupted before the response finished. Please retry."
-                                }
-                            }),
-                        ) {
-                            buf.push_str(&frame);
-                        }
+                    buf.extend(interrupted(&mut *converter));
                     return Some((Ok(Bytes::from(buf)), None));
                 }
                 None => {
@@ -384,9 +375,8 @@ fn stream_openai_response(body: Body, converter: Box<dyn StreamConverter + Send>
                             }
                         }
                     }
-                    for frame in converter.finish() {
-                        buf.push_str(&frame);
-                    }
+                    // message_stop or error already closed the converter; otherwise EOF is not success.
+                    buf.extend(interrupted(&mut *converter));
                     if buf.is_empty() {
                         return None;
                     }

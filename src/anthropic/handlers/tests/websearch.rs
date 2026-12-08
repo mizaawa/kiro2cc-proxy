@@ -5,7 +5,7 @@ mod tests {
 
     use super::super::super::bridge::{
         BridgeRoundOutcome, BridgeState, PendingSearch, body_dummy_bytes, bridge_execute_round,
-        build_web_search_result_block, flush_unpaired_search_blocks, harvest_bridge_round,
+        build_web_search_result_block, harvest_bridge_round,
     };
 
     use super::super::super::stream::stream_interrupted_error_event;
@@ -14,8 +14,6 @@ mod tests {
     use crate::anthropic::stream::StreamContext;
 
     use crate::kiro::parser::decoder::EventStreamDecoder;
-
-    use std::collections::VecDeque;
 
     #[test]
     fn test_web_search_result_block_shape() {
@@ -225,34 +223,5 @@ mod tests {
             "panic 兜底结果块 content 应为空数组"
         );
         assert_eq!(harvest.events[2].event, "error");
-    }
-
-    #[test]
-    fn test_flush_unpaired_search_blocks_drains_queue() {
-        // 非流式降级收尾：队列剩余 pending 全部补发空结果块，且队列被清空
-        let mut pending = VecDeque::new();
-        pending.push_back(PendingSearch {
-            tool_use_id: "tu-left-1".to_string(),
-            query: "a".to_string(),
-        });
-        pending.push_back(PendingSearch {
-            tool_use_id: "tu-left-2".to_string(),
-            query: "b".to_string(),
-        });
-        let mut blocks = Vec::new();
-
-        flush_unpaired_search_blocks(&mut pending, &mut blocks);
-
-        assert!(pending.is_empty(), "队列应被 drain 清空");
-        assert_eq!(blocks.len(), 2, "每条遗留 pending 补发一个结果块");
-        for (i, block) in blocks.iter().enumerate() {
-            assert_eq!(block["type"], "web_search_tool_result");
-            assert_eq!(
-                block["content"],
-                serde_json::json!([]),
-                "降级路径搜索未执行，结果块应为空数组"
-            );
-            let _ = i;
-        }
     }
 }

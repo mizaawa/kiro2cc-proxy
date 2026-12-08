@@ -526,7 +526,7 @@ docker compose pull
 docker compose up -d
 ```
 
-Skip `git pull` if you only need to update the image. The repository's Compose file defaults to `ghcr.io/mizaawa/kiro2cc-proxy:latest`. To pin an existing deployment to `v3.6.10`, for example, set `IMAGE_OWNER=mizaawa` and `IMAGE_TAG=v3.6.10` on separate lines in the deployment directory's `.env`. Run `docker compose config --images` before pulling to check the resolved image: shell variables take precedence over `.env`.
+Skip `git pull` if you only need to update the image. The repository's Compose file defaults to `ghcr.io/mizaawa/kiro2cc-proxy:latest`. To pin an existing deployment to `v3.6.12`, for example, set `IMAGE_OWNER=mizaawa` and `IMAGE_TAG=v3.6.12` on separate lines in the deployment directory's `.env`. Run `docker compose config --images` before pulling to check the resolved image: shell variables take precedence over `.env`.
 
 ### Option 3: systemd One-Click Install
 
@@ -677,7 +677,11 @@ See the format reference below. Restart the service after saving.
 
 Lower `priority` value = higher priority. Up to 3 retries per account, 9 per request, with automatic failover.
 
-`maxRpm` is the per-account requests-per-minute limit (`0` or omitted means unlimited); requests beyond it wait in a queue for that account. Set it in "Credentials → Edit account"; it applies immediately and is saved to `credentials.json`.
+`maxRpm` limits outbound attempts per minute on that account (`0` or omitted means unlimited). Edits under **Credentials → Edit account** apply immediately. Concurrent requests and retries each reserve a slot. When a short wait does not free one, the scheduler tries another eligible account; a key bound to just that account receives `429` and `Retry-After`.
+
+Exhausted monthly quota is distinct from a temporary throttle, connection failure, or 5xx. Messages, Claude Code, Chat, Responses and search use the same account scheduler. Failover respects key bindings, model selection and reserve floors. Once upstream text, reasoning or a tool call starts, the same round is never replayed.
+
+Turning **outbound cache simulation** off restores original statistics; it does not clear the cache. To report zero reads and writes, enable simulation with a single `0% / 0%` rule. OpenAI's `cached_tokens` reports reads only; writes are included in total input. The local usage ledger is not rewritten.
 
 ---
 

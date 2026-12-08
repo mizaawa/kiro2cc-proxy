@@ -161,12 +161,11 @@ impl KiroProvider {
 
     /// 重试预算使用的账号池大小：只统计未禁用账号，绑定 Key 时只统计绑定范围内的未禁用账号。
     /// 至少为 1，全部禁用时仍进入循环，由 acquire_context 返回明确的“无可用账号”错误。
-    pub(crate) fn retry_pool_size(&self, bound_ids: &[u64]) -> usize {
-        if bound_ids.is_empty() {
-            self.token_manager.available_count().max(1)
-        } else {
-            self.token_manager.available_count_in(bound_ids).max(1)
-        }
+    pub(crate) fn retry_pool_size(&self, model: Option<&str>, bound_ids: &[u64]) -> usize {
+        self.token_manager
+            .eligible_ids(model, bound_ids)
+            .len()
+            .max(1)
     }
 
     /// 获取 token_manager 的引用

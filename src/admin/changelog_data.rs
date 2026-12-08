@@ -69,6 +69,24 @@ const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub fn build_release_notes() -> Vec<ReleaseNote> {
     let mut notes = vec![
         ReleaseNote {
+            version: "3.6.12".to_string(),
+            is_latest: false,
+            groups: vec![fix_group(vec![
+                Bilingual::new(
+                    "账号调度识别 HTTP 和首个内容前的事件流限额、MCP JSON-RPC 限额，以及明确关闭超额计费的已耗尽余额。月额度耗尽退出调度，短期限流按等待时间冷却，连接失败或上游 5xx 不误记为欠额。",
+                    "Recognize quota rejections in HTTP, EventStream and MCP JSON-RPC, and confirmed exhausted balances with overage disabled. Remove exhausted credentials from routing; transient throttling and transport failures do not mark them out of quota.",
+                ),
+                Bilingual::new(
+                    "在绑定范围和现有模型、保留额度及调度设置内换号重试；并发请求不能抢同一个 RPM 名额。开始返回内容后不重放请求，失败续请求、损坏事件和中断流不再返回成功用量。",
+                    "Fail over within the key's account bindings and existing model, reserve and scheduling settings. Reserve RPM slots atomically. Never replay a round after content starts, or report successful usage for a failed continuation or broken stream.",
+                ),
+                Bilingual::new(
+                    "直查搜索、建议拦截补齐缓存用量结构；OpenAI 透传 Retry-After，Responses 压缩流保留长度截断终态。关闭出站模拟恢复原始读写，不清空上游缓存。",
+                    "Complete cache usage fields on direct search and intercepted suggestions, preserve Retry-After in OpenAI adapters, and report truncated compactions as incomplete. Disabling simulation preserves original cache reads and writes.",
+                ),
+            ])],
+        },
+        ReleaseNote {
             version: "3.6.11".to_string(),
             is_latest: false,
             groups: vec![fix_group(vec![

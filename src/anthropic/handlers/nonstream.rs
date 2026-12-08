@@ -19,7 +19,6 @@ use super::super::websearch;
 use super::bridge::{BridgeContext, PendingSearch, parse_bridge_query};
 use super::bridge::{
     build_continuation_request, build_search_tool_result, build_web_search_result_block,
-    flush_unpaired_search_blocks,
 };
 use super::error::map_provider_error_with_context;
 use super::helpers::strip_json_fences;
@@ -243,6 +242,18 @@ pub(crate) fn client_usage_json(
     )
 }
 
+fn fail_round(
+    guard: &mut Option<crate::model::usage::RequestGuard>,
+    err: anyhow::Error,
+    model: &str,
+    input_tokens: i32,
+) -> Response {
+    if let Some(guard) = guard {
+        guard.fail(&err.to_string());
+    }
+    map_provider_error_with_context(err, model, input_tokens)
+}
+
 /// 处理非流式请求
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_non_stream_request(
@@ -365,7 +376,7 @@ pub(crate) async fn handle_non_stream_request(
     // 每轮续请求可能故障转移到不同账号，直接沿用 provider 选号瞬间捕获的 (credential_id, identity_version)，
     // 防止在途更换同 ID 凭据后把旧响应扣给新身份
     let mut current_round_credential_id = credential_id;
-    let mut current_round_identity_version = Some(credential_identity_version);
+    let mut current_round_identity_version = credential_identity_version;
 
     // 收集工具调用的增量 JSON
     let mut tool_json_buffers: std::collections::HashMap<String, String> =
@@ -398,111 +409,138 @@ pub(crate) async fn handle_non_stream_request(
     'rounds: loop {
         // 解析事件流（首次请求与每轮续请求共用同一套收集逻辑）
         let mut decoder = EventStreamDecoder::new();
-        if let Err(e) = decoder.feed(&body_bytes) {
-            tracing::warn!("缓冲区溢出: {}", e);
-        }
-
-        for result in decoder.decode_iter() {
-            match result {
-                Ok(frame) => {
-                    if let Ok(event) = Event::from_frame(frame) {
-                        collect_native_reasoning(
-                            &event,
-                            &mut native_reasoning,
-                            &mut native_thinking_blocks,
+        for chunk in body_bytes.chunks(64 * 1024) {
+            if let Err(e) = decoder.feed(chunk) {
+                return fail_round(&mut request_guard, e.into(), model, input_tokens);
+            }
+            for result in decoder.decode_iter() {
+                let event = match result.and_then(Event::from_frame) {
+                    Ok(event) => event,
+                    Err(e) => return fail_round(&mut request_guard, e.into(), model, input_tokens),
+                };
+                if let Some((status, body)) =
+                    crate::kiro::provider::KiroProvider::event_failure(&event)
+                {
+                    provider.observe_late_rejection(
+                        current_round_credential_id,
+                        current_round_identity_version,
+                        status,
+                        body,
+                    );
+                    let reason = match status {
+                        StatusCode::PAYMENT_REQUIRED => "quota_exhausted_after_output",
+                        StatusCode::TOO_MANY_REQUESTS => {
+                            "429: upstream account throttled after admission"
+                        }
+                        _ => "Upstream generation failed after admission",
+                    };
+                    return fail_round(
+                        &mut request_guard,
+                        anyhow::anyhow!(reason),
+                        model,
+                        input_tokens,
+                    );
+                }
+                collect_native_reasoning(
+                    &event,
+                    &mut native_reasoning,
+                    &mut native_thinking_blocks,
+                );
+                match event {
+                    Event::AssistantResponse(resp) => {
+                        text_content.push_str(&resp.content);
+                    }
+                    Event::ToolUse(tool_use) => {
+                        // 桥接截获（D4 非流式段）：轮次未达上限的
+                        // web_search toolUse 聚合分片，不解析为普通
+                        // tool_use 块（不置 has_tool_use，避免
+                        // stop_reason 误覆盖）；轮次耗尽按普通路径透传
+                        let (intercepted, completed) = non_stream_bridge_step(
+                            &mut collecting,
+                            rounds_used,
+                            max_rounds,
+                            &tool_use,
                         );
-                        match event {
-                            Event::AssistantResponse(resp) => {
-                                text_content.push_str(&resp.content);
+                        if intercepted {
+                            // 计费口径（S2，对齐流式 bridge_handle_event 与
+                            // process_tool_use）：截获调用的全部分片 input
+                            // 无条件计入——上游已生成即已计费
+                            intercepted_input_text.push_str(&tool_use.input);
+                            if let Some(pending) = completed {
+                                visibility_blocks.push(json!({
+                                    "type": "server_tool_use",
+                                    "id": pending.tool_use_id.clone(),
+                                    "name": "web_search",
+                                    "input": { "query": pending.query.clone() }
+                                }));
+                                pending_search.push_back(pending);
+                                rounds_used += 1;
                             }
-                            Event::ToolUse(tool_use) => {
-                                // 桥接截获（D4 非流式段）：轮次未达上限的
-                                // web_search toolUse 聚合分片，不解析为普通
-                                // tool_use 块（不置 has_tool_use，避免
-                                // stop_reason 误覆盖）；轮次耗尽按普通路径透传
-                                let (intercepted, completed) = non_stream_bridge_step(
-                                    &mut collecting,
-                                    rounds_used,
-                                    max_rounds,
-                                    &tool_use,
-                                );
-                                if intercepted {
-                                    // 计费口径（S2，对齐流式 bridge_handle_event 与
-                                    // process_tool_use）：截获调用的全部分片 input
-                                    // 无条件计入——上游已生成即已计费
-                                    intercepted_input_text.push_str(&tool_use.input);
-                                    if let Some(pending) = completed {
-                                        visibility_blocks.push(json!({
-                                            "type": "server_tool_use",
-                                            "id": pending.tool_use_id.clone(),
-                                            "name": "web_search",
-                                            "input": { "query": pending.query.clone() }
-                                        }));
-                                        pending_search.push_back(pending);
-                                        rounds_used += 1;
-                                    }
-                                    continue;
-                                }
+                            continue;
+                        }
 
-                                has_tool_use = true;
+                        has_tool_use = true;
 
-                                // 累积工具的 JSON 输入
-                                let buffer = tool_json_buffers
-                                    .entry(tool_use.tool_use_id.clone())
-                                    .or_default();
-                                buffer.push_str(&tool_use.input);
+                        // 累积工具的 JSON 输入
+                        let buffer = tool_json_buffers
+                            .entry(tool_use.tool_use_id.clone())
+                            .or_default();
+                        buffer.push_str(&tool_use.input);
 
-                                // 如果是完整的工具调用，添加到列表
-                                if tool_use.stop {
-                                    let input: serde_json::Value = if buffer.is_empty() {
-                                        serde_json::json!({})
-                                    } else {
-                                        serde_json::from_str(buffer).unwrap_or_else(|e| {
-                                            tracing::warn!(
-                                                "工具输入 JSON 解析失败: {}, tool_use_id: {}",
-                                                e,
-                                                tool_use.tool_use_id
-                                            );
-                                            serde_json::json!({})
-                                        })
-                                    };
+                        // 如果是完整的工具调用，添加到列表
+                        if tool_use.stop {
+                            let input: serde_json::Value = if buffer.is_empty() {
+                                serde_json::json!({})
+                            } else {
+                                serde_json::from_str(buffer).unwrap_or_else(|e| {
+                                    tracing::warn!(
+                                        "工具输入 JSON 解析失败: {}, tool_use_id: {}",
+                                        e,
+                                        tool_use.tool_use_id
+                                    );
+                                    serde_json::json!({})
+                                })
+                            };
 
-                                    tool_uses.push(json!({
-                                        "type": "tool_use",
-                                        "id": tool_use.tool_use_id,
-                                        "name": tool_use.name,
-                                        "input": input
-                                    }));
-                                }
-                            }
-                            Event::ContextUsage(context_usage) => {
-                                // contextUsage 本地化：弃用 percentage × window 反算，
-                                // 仅保留 100% 触发 stop_reason 兜底
-                                if context_usage.context_usage_percentage >= 100.0 {
-                                    stop_reason = "model_context_window_exceeded".to_string();
-                                }
-                                tracing::debug!(
-                                    "[deprecated] contextUsageEvent: {:.2}% (仅记录, 不参与 input_tokens 反算)",
-                                    context_usage.context_usage_percentage,
-                                );
-                            }
-                            Event::Metering(metering) => {
-                                metered_cache.update(&metering);
-                                round_metering_usage = Some(metering.usage);
-                            }
-                            Event::Exception { exception_type, .. }
-                                if exception_type == "ContentLengthExceededException" =>
-                            {
-                                stop_reason = "max_tokens".to_string();
-                            }
-                            _ => {}
+                            tool_uses.push(json!({
+                                "type": "tool_use",
+                                "id": tool_use.tool_use_id,
+                                "name": tool_use.name,
+                                "input": input
+                            }));
                         }
                     }
-                }
-                Err(e) => {
-                    tracing::warn!("解码事件失败: {}", e);
+                    Event::ContextUsage(context_usage) => {
+                        // contextUsage 本地化：弃用 percentage × window 反算，
+                        // 仅保留 100% 触发 stop_reason 兜底
+                        if context_usage.context_usage_percentage >= 100.0 {
+                            stop_reason = "model_context_window_exceeded".to_string();
+                        }
+                        tracing::debug!(
+                            "[deprecated] contextUsageEvent: {:.2}% (仅记录, 不参与 input_tokens 反算)",
+                            context_usage.context_usage_percentage,
+                        );
+                    }
+                    Event::Metering(metering) => {
+                        metered_cache.update(&metering);
+                        round_metering_usage = Some(metering.usage);
+                    }
+                    Event::Exception { exception_type, .. }
+                        if exception_type == "ContentLengthExceededException" =>
+                    {
+                        stop_reason = "max_tokens".to_string();
+                    }
+                    _ => {}
                 }
             }
+        }
+        if decoder.buffer_len() != 0 {
+            return fail_round(
+                &mut request_guard,
+                anyhow::anyhow!("Incomplete upstream EventStream frame"),
+                model,
+                input_tokens,
+            );
         }
 
         flush_native_reasoning(&mut native_reasoning, &mut native_thinking_blocks);
@@ -512,7 +550,7 @@ pub(crate) async fn handle_non_stream_request(
             metering_usage = Some(metering_usage.unwrap_or(0.0) + rc);
             provider.token_manager().record_credits_used_for_identity(
                 current_round_credential_id,
-                current_round_identity_version,
+                Some(current_round_identity_version),
                 rc,
             );
         }
@@ -555,13 +593,7 @@ pub(crate) async fn handle_non_stream_request(
         let request_body = match serde_json::to_string(&kiro_request) {
             Ok(body) => body,
             Err(e) => {
-                // 降级：放弃续请求，保留首轮已收集内容走正常组装路径
-                // （与流式 Failed 分支语义对齐——结果块已入 visibility_blocks）
-                tracing::error!("web_search 续请求序列化失败，降级返回已收集内容: {}", e);
-                // 不写回 evolution_base：break 后直接退出 'rounds 循环，
-                // 该变量不再被读取，写回无实际效果
-                flush_unpaired_search_blocks(&mut pending_search, &mut visibility_blocks);
-                break 'rounds;
+                return fail_round(&mut request_guard, e.into(), model, input_tokens);
             }
         };
 
@@ -577,18 +609,11 @@ pub(crate) async fn handle_non_stream_request(
         {
             Ok((resp, next_credential_id, next_identity_version)) => {
                 current_round_credential_id = next_credential_id;
-                current_round_identity_version = Some(next_identity_version);
+                current_round_identity_version = next_identity_version;
                 body_bytes = match resp.bytes().await {
                     Ok(bytes) => bytes,
                     Err(e) => {
-                        // 降级：续请求响应读取失败，保留已收集内容正常收尾
-                        tracing::error!(
-                            "读取 web_search 续请求响应体失败，降级返回已收集内容: {}",
-                            e
-                        );
-                        // 不写回 evolution_base：break 后直接退出 'rounds 循环
-                        flush_unpaired_search_blocks(&mut pending_search, &mut visibility_blocks);
-                        break 'rounds;
+                        return fail_round(&mut request_guard, e.into(), model, input_tokens);
                     }
                 };
                 // 演进基底更新为本轮续请求所用状态（下一轮基于它演进）
@@ -597,12 +622,7 @@ pub(crate) async fn handle_non_stream_request(
                 evolution_base = Some(kiro_request.conversation_state);
             }
             Err(e) => {
-                // 降级：续请求发起失败，保留首轮已收集内容走正常组装路径
-                // （与流式 Failed 分支语义对齐，不再丢弃已有响应）
-                tracing::error!("web_search 续请求发起失败，降级返回已收集内容: {}", e);
-                // 不写回 evolution_base：break 后直接退出 'rounds 循环
-                flush_unpaired_search_blocks(&mut pending_search, &mut visibility_blocks);
-                break 'rounds;
+                return fail_round(&mut request_guard, e, model, input_tokens);
             }
         }
     }

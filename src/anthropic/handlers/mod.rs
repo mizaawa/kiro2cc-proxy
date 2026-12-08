@@ -15,6 +15,7 @@ mod post_messages;
 mod post_messages_cc;
 mod stream;
 
+pub(crate) use error::map_provider_error_with_context;
 pub use helpers::count_tokens;
 pub(crate) use models::available_model_to_model;
 pub(crate) use models::build_model_list;

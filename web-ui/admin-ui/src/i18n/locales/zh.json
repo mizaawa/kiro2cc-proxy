@@ -288,6 +288,7 @@
     "regionFallbackGlobal": "跟随全局",
     "stateEnabled": "已启用",
     "failureCountLabel": "连续失败次数",
+    "accountCooldown": "限流冷却 · {{seconds}} 秒后重试",
     "throttleCountLabel": "7 天限流次数",
     "lastUsedAtLabel": "最后使用时间",
     "proxyConfigured": "已配置",

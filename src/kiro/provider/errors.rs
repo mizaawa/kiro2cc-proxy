@@ -133,7 +133,7 @@ impl KiroProvider {
 
     /// 429 后的处理决策。
     ///
-    /// - 多账号池：沿用原退避并切换账号（等待提示只针对当前账号）
+    /// - 多账号池：当前账号的等待提示不阻塞其它合规账号
     /// - 单账号池：上游给了等待时间且 ≤ 20s 按其等待，> 20s 停止重试；
     ///   未给出时账号级限流按 1s/2s 退避，其余沿用原退避
     pub(crate) fn throttle_action(
@@ -143,7 +143,7 @@ impl KiroProvider {
         attempt: usize,
     ) -> ThrottleAction {
         if !small_pool {
-            return ThrottleAction::Retry(Self::throttle_delay(attempt));
+            return ThrottleAction::Retry(Duration::ZERO);
         }
         match retry_after {
             Some(d) if d > UPSTREAM_RETRY_AFTER_MAX => ThrottleAction::GiveUp,
@@ -183,13 +183,26 @@ impl KiroProvider {
 
         if rpm.credential_rpm(credential_id) >= max_rpm as u64 {
             tracing::warn!(
-                "[RPM-GATE] credential={} still over limit after wait{}, proceeding anyway",
+                "[RPM-GATE] credential={} still over limit after wait{}, will not send",
                 credential_id,
                 tag
             );
             return false;
         }
         true
+    }
+
+    pub(super) fn local_rpm_error(&self, id: u64) -> anyhow::Error {
+        let wait = self
+            .rpm_tracker
+            .as_ref()
+            .and_then(|r| r.time_until_slot(id, self.token_manager.max_rpm_of(id).unwrap_or(0)));
+        UpstreamThrottled {
+            message: "429: configured account RPM limit reached".into(),
+            retry_after: wait,
+            account_level: true,
+        }
+        .into()
     }
 
     pub(crate) fn is_monthly_request_limit(body: &str) -> bool {
@@ -222,7 +235,7 @@ impl KiroProvider {
     pub(crate) fn is_quota_exhausted_response(status: u16, body: &str) -> bool {
         match status {
             402 => Self::is_monthly_request_limit(body),
-            400 => Self::has_monthly_request_reason(body),
+            400 | 403 | 429 => Self::has_monthly_request_reason(body),
             _ => false,
         }
     }

@@ -74,6 +74,8 @@ pub struct CredentialEntrySnapshot {
     pub health_status: HealthStatus,
     /// 被限流次数（429 响应，累计）
     pub throttle_count: u64,
+    pub cooldown_seconds: Option<u64>,
+    pub routable: bool,
     /// 禁用原因（manual / too_many_failures / quota_exceeded / invalid_refresh_token /
     /// too_many_refresh_failures）；None = 未禁用。Admin 面板据此区分「已禁用」与「额度已用尽」
     #[serde(skip_serializing_if = "Option::is_none")]

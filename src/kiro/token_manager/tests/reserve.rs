@@ -858,3 +858,66 @@ async fn ensure_within_reserve_does_not_queue_behind_inflight_refresh_when_basel
     .expect("已有 Known 基准时不应排队等待在途刷新");
     assert!(allowed, "未触线账号应按本地快照直接放行");
 }
+
+#[test]
+fn confirmed_upstream_balance_and_overage_are_not_an_estimated_reserve() {
+    use crate::kiro::model::usage_limits::OverageConfiguration;
+    for (enabled, status, used, expect_block) in [
+        (Some(false), "DISABLED", 100.0, true),
+        (Some(false), "DISABLED", 99.0, false),
+        (Some(true), "ENABLED", 100.0, false),
+        (None, "UNKNOWN", 100.0, false),
+    ] {
+        let manager = MultiTokenManager::new(
+            Config::default(),
+            vec![KiroCredentials::default()],
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let mut usage = mock_usage(
+            100.0,
+            used,
+            Some((chrono::Utc::now().timestamp() + 3600) as f64),
+        );
+        usage.overage_configuration = Some(OverageConfiguration {
+            overage_enabled: enabled,
+            overage_status: Some(status.to_owned()),
+        });
+        manager.update_balance_snapshot_for_identity(1, 0, 0.0, 0, &usage);
+        assert_eq!(manager.available_count() == 0, expect_block);
+        if expect_block {
+            let entries = manager.entries.lock();
+            assert_eq!(
+                entries[0].disabled_reason,
+                Some(DisabledReason::QuotaExceeded)
+            );
+            assert!(entries[0].quota_reset_at.is_some());
+        }
+    }
+}
+
+#[test]
+fn late_rejection_does_not_disable_a_replaced_account() {
+    let manager = MultiTokenManager::new(
+        Config::default(),
+        vec![KiroCredentials::default()],
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    manager.cool_account(1, 0, std::time::Duration::from_secs(30));
+    {
+        let mut entries = manager.entries.lock();
+        MultiTokenManager::bump_identity_version_in_lock(
+            &mut entries[0],
+            &mut manager.balance_snapshots.lock(),
+        );
+    }
+    manager.report_quota_for_identity(1, 0);
+    manager.cool_account(1, 0, std::time::Duration::from_secs(30));
+    assert!(manager.ready_to_send(1, 1));
+    assert!(!manager.ready_to_send(1, 0));
+}

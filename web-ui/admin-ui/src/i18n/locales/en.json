@@ -288,6 +288,7 @@
     "regionFallbackGlobal": "Global default",
     "stateEnabled": "Enabled",
     "failureCountLabel": "Consecutive Failures",
+    "accountCooldown": "Rate limited · retry in {{seconds}}s",
     "throttleCountLabel": "Throttles (7d)",
     "lastUsedAtLabel": "Last Used At",
     "proxyConfigured": "Configured",

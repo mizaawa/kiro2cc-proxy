@@ -117,6 +117,8 @@ impl MultiTokenManager {
                     last_throttled_wall: None,
                     last_refreshed_at: None,
                     rotation_bias: 0,
+                    cooldown_until: None,
+                    unreachable_until: None,
                     quota_exhausted_at: None,
                     quota_reset_at: None,
                     quota_reserve_fingerprint: None,
@@ -328,16 +330,8 @@ impl MultiTokenManager {
         self.entries.lock().iter().filter(|e| !e.disabled).count()
     }
 
-    /// `ids` 中未禁用账号的数量
-    pub fn available_count_in(&self, ids: &[u64]) -> usize {
-        self.entries
-            .lock()
-            .iter()
-            .filter(|e| !e.disabled && ids.contains(&e.id))
-            .count()
-    }
-
     /// 返回当前未禁用账号的 id 列表
+    #[cfg(test)]
     pub fn credential_ids(&self) -> Vec<u64> {
         self.entries
             .lock()
@@ -355,6 +349,35 @@ impl MultiTokenManager {
         )
     }
 
+    /// Apply the normal model fallback to the *original* pool. Excluding a
+    /// failed account first could turn a known-unsupported model into a fallback.
+    pub(super) fn model_pool<'a>(
+        &self,
+        entries: &'a [CredentialEntry],
+        model: Option<&str>,
+        ids: &[u64],
+    ) -> Vec<&'a CredentialEntry> {
+        self.prefer_model_supporters(
+            entries
+                .iter()
+                .filter(|e| {
+                    !e.disabled
+                        && (ids.is_empty() || ids.contains(&e.id))
+                        && self.tier_allows_model(e.id, &e.credentials, model)
+                })
+                .collect(),
+            model,
+        )
+    }
+
+    pub(crate) fn eligible_ids(&self, model: Option<&str>, ids: &[u64]) -> Vec<u64> {
+        self.model_pool(&self.entries.lock(), model, ids)
+            .into_iter()
+            .filter(|e| e.routable())
+            .map(|e| e.id)
+            .collect()
+    }
+
     /// 根据负载均衡模式选择下一个账号
     ///
     /// - priority 模式：选择优先级最高（priority 最小）的可用账号
@@ -369,27 +392,11 @@ impl MultiTokenManager {
     ) -> Option<(u64, KiroCredentials, u64)> {
         let entries = self.entries.lock();
 
-        // 过滤可用账号
-        let available: Vec<_> = entries
-            .iter()
-            .filter(|e| {
-                if e.disabled {
-                    return false;
-                }
-                // 账号 ID 白名单过滤（空列表表示不限制）
-                if !allowed_ids.is_empty() && !allowed_ids.contains(&e.id) {
-                    return false;
-                }
-                // opus 模型需要检查订阅等级（Free 账号仅在上游模型列表明确包含时放行）
-                if !self.tier_allows_model(e.id, &e.credentials, model) {
-                    return false;
-                }
-                true
-            })
+        let available: Vec<_> = self
+            .model_pool(&entries, model, allowed_ids)
+            .into_iter()
+            .filter(|e| e.routable())
             .collect();
-
-        // 按账号实际可用模型过滤（探测结果未知时不排除，详见 prefer_model_supporters）
-        let available = self.prefer_model_supporters(available, model);
 
         if available.is_empty() {
             return None;
@@ -497,7 +504,7 @@ impl MultiTokenManager {
                         .iter()
                         .find(|e| {
                             e.id == current_id
-                                && !e.disabled
+                                && e.routable()
                                 && Self::compute_health(e) != HealthStatus::Unhealthy
                                 && self.tier_allows_model(e.id, &e.credentials, model)
                                 && !self.is_known_unsupported(e.id, model)
@@ -514,14 +521,16 @@ impl MultiTokenManager {
                     // 没有可用账号：如果是"自动禁用导致全灭"，做一次类似重启的自愈
                     if best.is_none() {
                         let mut entries = self.entries.lock();
-                        if entries.iter().any(|e| {
-                            e.disabled
-                                && matches!(
-                                    e.disabled_reason,
-                                    Some(DisabledReason::TooManyFailures)
-                                        | Some(DisabledReason::TooManyRefreshFailures)
-                                )
-                        }) {
+                        if entries.iter().all(|e| e.disabled)
+                            && entries.iter().any(|e| {
+                                e.disabled
+                                    && matches!(
+                                        e.disabled_reason,
+                                        Some(DisabledReason::TooManyFailures)
+                                            | Some(DisabledReason::TooManyRefreshFailures)
+                                    )
+                            })
+                        {
                             tracing::warn!(
                                 "所有账号均已被自动禁用，执行自愈：重置失败计数并重新启用（等价于重启）"
                             );
@@ -658,11 +667,7 @@ impl MultiTokenManager {
         allowed_ids: &[u64],
         avoid_ids: &[u64],
     ) -> anyhow::Result<CallContext> {
-        let base_ids: Vec<u64> = if allowed_ids.is_empty() {
-            self.entries.lock().iter().map(|e| e.id).collect()
-        } else {
-            allowed_ids.to_vec()
-        };
+        let base_ids = self.eligible_ids(model, allowed_ids);
         let remaining: Vec<u64> = base_ids
             .iter()
             .filter(|id| !avoid_ids.contains(id))
@@ -695,16 +700,33 @@ impl MultiTokenManager {
         avoid_ids: &[u64],
     ) -> anyhow::Result<CallContext> {
         let Some(cid) = continuation_id else {
-            // 新会话无 continuation_id 是正常流程，不计入 miss，避免稀释真实掉线率
-            return self.acquire_context_filtered(model, allowed_ids).await;
+            // Requests without session affinity must still avoid the failed account on retry.
+            return if avoid_ids.is_empty() {
+                self.acquire_context_filtered(model, allowed_ids).await
+            } else {
+                self.acquire_context_avoiding(model, allowed_ids, avoid_ids)
+                    .await
+            };
         };
 
         // 绑定是否指向本次请求内已限流的账号：决定后续是否保留绑定
         let bound_to_avoided = {
-            let cache = self.sticky_cache.lock();
-            cache
+            let binding = self
+                .sticky_cache
+                .lock()
                 .get(cid)
-                .is_some_and(|e| avoid_ids.contains(&e.credential_id))
+                .filter(|e| e.inserted_at.elapsed() < STICKY_CACHE_TTL)
+                .map(|e| e.credential_id);
+            binding.is_some_and(|id| {
+                self.entries.lock().iter().any(|e| {
+                    e.id == id
+                        && !e.disabled
+                        && (allowed_ids.is_empty() || allowed_ids.contains(&id))
+                        && self.tier_allows_model(id, &e.credentials, model)
+                        && !self.is_known_unsupported(id, model)
+                        && (avoid_ids.contains(&id) || !e.routable())
+                })
+            })
         };
 
         // 步骤 ①②：从 sticky_cache 查找，验证 TTL + 健康状态
@@ -722,7 +744,7 @@ impl MultiTokenManager {
                         .find(|e| {
                             e.id == entry.credential_id
                                 && !avoid_ids.contains(&e.id)
-                                && !e.disabled
+                                && e.routable()
                                 && !matches!(
                                     Self::compute_health(e),
                                     HealthStatus::Unhealthy | HealthStatus::Disabled
@@ -755,8 +777,7 @@ impl MultiTokenManager {
                             .entry(cid.to_string())
                             .and_modify(|e| {
                                 e.inserted_at = Instant::now();
-                                // 成功命中说明该账号仍可承载此会话，清零连续限流计数
-                                e.consecutive_throttles = 0;
+                                // Selection is not upstream success. Clear throttles only after admission.
                             });
                         return Ok(ctx);
                     }

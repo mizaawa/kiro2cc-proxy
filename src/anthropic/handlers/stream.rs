@@ -235,6 +235,13 @@ pub(crate) fn stream_interrupted_error_event() -> SseEvent {
     )
 }
 
+fn rejection_after_output(kind: &str, message: &str) -> SseEvent {
+    SseEvent::new(
+        "error",
+        serde_json::json!({"type":"error", "error":{"type":kind, "message":message}}),
+    )
+}
+
 /// 带流持续时长的"流中断"error 事件。
 ///
 /// 与 [`stream_interrupted_error_event`] 同为 `overloaded_error`（保持客户端可重试语义，
@@ -414,15 +421,21 @@ fn create_sse_stream(
                     match chunk_result {
                         Some(Ok(chunk)) => {
                             // 解码事件
-                            if let Err(e) = decoder.feed(&chunk) {
-                                tracing::warn!("缓冲区溢出: {}", e);
-                            }
-
+                            let mut failure = decoder.feed(&chunk).err().map(|e| e.to_string());
                             let mut events = Vec::new();
-                            for result in decoder.decode_iter() {
-                                match result {
-                                    Ok(frame) => match Event::from_frame(frame) {
+                            let mut rejection = None;
+                            if failure.is_none() {
+                                for result in decoder.decode_iter() {
+                                    match result.and_then(Event::from_frame) {
                                         Ok(event) => {
+                                            if let Some((status, body)) = crate::kiro::provider::KiroProvider::event_failure(&event) {
+                                                if let Some((id, version)) = ctx.round_identity() {
+                                                    provider.observe_late_rejection(id, version, status, body);
+                                                }
+                                                rejection = Some(status);
+                                                failure = Some(format!("Upstream generation rejected after admission: {status}"));
+                                                break;
+                                            }
                                             // 桥接截获优先：web_search toolUse 不透传为
                                             // 普通 tool_use SSE，改为客户端可见性块（D4/D8）
                                             let (consumed, mut bridge_events) =
@@ -446,26 +459,26 @@ fn create_sse_stream(
                                             }
                                             events.extend(bridge_events);
                                         }
-                                        Err(e) => {
-                                            tracing::warn!(
-                                                "事件帧解析失败，帧内容被丢弃: {}",
-                                                e
-                                            );
-                                        }
-                                    },
-                                    Err(e) => {
-                                        tracing::warn!("解码事件失败: {}", e);
+                                        Err(e) => { failure = Some(e.to_string()); break; }
                                     }
                                 }
                             }
-
+                            let finished = failure.is_some();
+                            if let Some(error) = failure {
+                                ctx.fail_request(&error);
+                                events.push(match rejection {
+                                    Some(StatusCode::PAYMENT_REQUIRED) => rejection_after_output("quota_exceeded_error", "The selected account exhausted its quota after output started. The request was not replayed."),
+                                    Some(StatusCode::TOO_MANY_REQUESTS) => rejection_after_output("rate_limit_error", "The selected account was rate limited after output started. The request was not replayed."),
+                                    _ => stream_interrupted_error_event(),
+                                });
+                            }
                             // 转换为 SSE 字节流
                             let bytes: Vec<Result<Bytes, Infallible>> = events
                                 .into_iter()
                                 .map(|e| Ok(Bytes::from(e.to_sse_string())))
                                 .collect();
 
-                            Some((stream::iter(bytes), (body_stream, ctx, decoder, false, ping_interval, deadline, bridge, bridge_ctx, provider, round_in_flight)))
+                            Some((stream::iter(bytes), (body_stream, ctx, decoder, finished, ping_interval, deadline, bridge, bridge_ctx, provider, round_in_flight)))
                         }
                         Some(Err(e)) => {
                             let e = e.without_url();
@@ -477,33 +490,9 @@ fn create_sse_stream(
                                 stream_elapsed_secs = stream_started_at.elapsed().as_secs(),
                                 "读取响应流失败"
                             );
-                            let final_events = if ctx.is_empty_response() {
-                                let oversized = ctx.empty_response_is_oversized_context();
-                                tracing::warn!(
-                                    oversized_context = oversized,
-                                    est_input_tokens = ctx.input_tokens,
-                                    "流解码错误且无内容，补发 error 事件"
-                                );
-                                if oversized {
-                                    ctx.generate_final_events()
-                                } else {
-                                    ctx.fail_request("Upstream returned an empty response");
-                                    vec![empty_response_error_event(false)]
-                                }
-                            } else {
-                                let elapsed = stream_started_at.elapsed();
-                                ctx.fail_request(&format!(
-                                    "Upstream stream interrupted after {}s: {}",
-                                    elapsed.as_secs(),
-                                    e
-                                ));
-                                tracing::warn!(
-                                    est_input_tokens = ctx.input_tokens,
-                                    stream_elapsed_secs = elapsed.as_secs(),
-                                    "流读取错误但已产生部分内容，补发 error 事件防止伪装成正常完成"
-                                );
-                                vec![stream_interrupted_error_event_after(elapsed)]
-                            };
+                            let elapsed = stream_started_at.elapsed();
+                            ctx.fail_request(&format!("Upstream stream interrupted after {}s: {e}", elapsed.as_secs()));
+                            let final_events = vec![stream_interrupted_error_event_after(elapsed)];
                             let bytes: Vec<Result<Bytes, Infallible>> = final_events
                                 .into_iter()
                                 .map(|e| Ok(Bytes::from(e.to_sse_string())))
@@ -511,6 +500,11 @@ fn create_sse_stream(
                             Some((stream::iter(bytes), (body_stream, ctx, decoder, true, ping_interval, deadline, bridge, bridge_ctx, provider, round_in_flight)))
                         }
                         None => {
+                            if decoder.buffer_len() != 0 {
+                                ctx.fail_request("Incomplete upstream EventStream frame");
+                                let bytes = vec![Ok(Bytes::from(stream_interrupted_error_event().to_sse_string()))];
+                                return Some((stream::iter(bytes), (body_stream, ctx, decoder, true, ping_interval, deadline, bridge, bridge_ctx, provider, round_in_flight)));
+                            }
                             // 桥接态（存在待执行搜索且无 in-flight 轮）→ spawn 后台
                             // 桥接轮（修复③ v2），JoinHandle 存入状态元组第 10 元，
                             // 由 select! 的条件分支收割；剩余 pending 在续流自然结束

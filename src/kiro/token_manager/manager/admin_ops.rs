@@ -93,7 +93,7 @@ impl MultiTokenManager {
     pub fn snapshot(&self) -> ManagerSnapshot {
         let entries = self.entries.lock();
         let current_id = *self.current_id.lock();
-        let available = entries.iter().filter(|e| !e.disabled).count();
+        let available = entries.iter().filter(|e| e.routable()).count();
 
         ManagerSnapshot {
             entries: entries
@@ -126,6 +126,11 @@ impl MultiTokenManager {
                     proxy_url: e.credentials.proxy_url.clone(),
                     health_status: Self::compute_health(e),
                     throttle_count: e.throttle_count,
+                    cooldown_seconds: e
+                        .cooldown_until
+                        .and_then(|t| t.checked_duration_since(Instant::now()))
+                        .map(|d| d.as_millis().div_ceil(1000) as u64),
+                    routable: e.routable(),
                     disabled_reason: e.disabled_reason,
                     thinking_adaptive: e.credentials.thinking_adaptive,
                     max_rpm: e.credentials.max_rpm,
@@ -383,6 +388,8 @@ impl MultiTokenManager {
                 .find(|e| e.id == id)
                 .ok_or_else(|| anyhow::anyhow!("账号不存在: {}", id))?;
             if !disabled {
+                entry.cooldown_until = None;
+                entry.unreachable_until = None;
                 // 启用时重置失败计数与额度禁用元数据
                 entry.clear_quota_disable();
                 entry.failure_count = 0;
@@ -1040,6 +1047,8 @@ impl MultiTokenManager {
                 last_throttled_wall: None,
                 last_refreshed_at: None,
                 rotation_bias: 0,
+                cooldown_until: None,
+                unreachable_until: None,
                 quota_exhausted_at: None,
                 quota_reset_at: None,
                 quota_reserve_fingerprint: None,

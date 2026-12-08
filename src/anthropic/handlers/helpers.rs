@@ -432,6 +432,7 @@ pub(crate) fn estimate_prefix_tokens(payload: &MessagesRequest, prefix_cached: b
 /// `model` 回显请求模型、usage 全部为 0：下游计费网关（如 sub2api）按响应的
 /// model / usage 记账，回显假模型名会被标记"模型不一致"，非零 output 会被计费。
 pub(crate) fn suggestion_mode_response(stream: bool, model: &str) -> axum::response::Response {
+    let usage = crate::anthropic::usage::usage_json(Default::default(), model, 0);
     if !stream {
         return axum::response::Response::builder()
             .status(axum::http::StatusCode::OK)
@@ -445,12 +446,7 @@ pub(crate) fn suggestion_mode_response(stream: bool, model: &str) -> axum::respo
                     "model": model,
                     "stop_reason": "end_turn",
                     "stop_sequence": null,
-                    "usage": {
-                        "input_tokens": 0,
-                        "output_tokens": 0,
-                        "cache_creation_input_tokens": 0,
-                        "cache_read_input_tokens": 0
-                    }
+                    "usage": usage
                 })
                 .to_string(),
             ))
@@ -475,12 +471,7 @@ pub(crate) fn suggestion_mode_response(stream: bool, model: &str) -> axum::respo
                     "model": model,
                     "stop_reason": null,
                     "stop_sequence": null,
-                    "usage": {
-                        "input_tokens": 0,
-                        "output_tokens": 0,
-                        "cache_creation_input_tokens": 0,
-                        "cache_read_input_tokens": 0
-                    }
+                    "usage": usage
                 }
             }),
         ),
@@ -501,7 +492,7 @@ pub(crate) fn suggestion_mode_response(stream: bool, model: &str) -> axum::respo
             serde_json::json!({
                 "type": "message_delta",
                 "delta": { "stop_reason": "end_turn", "stop_sequence": null },
-                "usage": { "input_tokens": 0, "output_tokens": 0 }
+                "usage": usage
             }),
         ),
         SseEvent::new(

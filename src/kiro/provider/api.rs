@@ -1,4 +1,7 @@
 //! Kiro 上游调用公开入口：call_api / call_api_stream / call_mcp（含 MCP 重试）。
+use super::errors::{ThrottleAction, UpstreamThrottled};
+use super::retry::next_cred_attempt;
+use std::collections::HashMap;
 use tokio::time::sleep;
 
 use super::core::{KiroProvider, MAX_RETRIES_PER_CREDENTIAL, MAX_TOTAL_RETRIES};
@@ -27,7 +30,7 @@ impl KiroProvider {
     /// - 400 Bad Request: 直接返回错误，不计入账号失败（MONTHLY_REQUEST_COUNT 除外，见下条）
     /// - 401/403: 视为账号/权限问题，计入失败次数并允许故障转移
     /// - 402/400 MONTHLY_REQUEST_COUNT: 视为额度用尽，禁用账号并切换
-    /// - 429/5xx/网络等瞬态错误: 重试但不禁用或切换账号（避免误把所有账号锁死）
+    /// - 429/5xx/网络等瞬态错误: 在候选池内重试但不永久禁用（避免误把所有账号锁死）
     ///
     /// # Arguments
     /// * `request_body` - JSON 格式的请求体字符串
@@ -77,8 +80,8 @@ impl KiroProvider {
         request_body: &str,
         bound_ids: &[u64],
     ) -> anyhow::Result<(reqwest::Response, u64)> {
-        let _permit = self.concurrency_limit.acquire().await?;
-        let effective_pool = self.retry_pool_size(bound_ids);
+        let _permit = self.concurrency_limit.clone().acquire_owned().await?;
+        let effective_pool = self.retry_pool_size(None, bound_ids);
         let max_retries = (effective_pool * MAX_RETRIES_PER_CREDENTIAL).min(MAX_TOTAL_RETRIES);
         let small_pool = effective_pool <= 1;
         let mut last_error: Option<anyhow::Error> = None;
@@ -87,13 +90,19 @@ impl KiroProvider {
         // 本次请求内已限流的账号：重试时避开，但不销毁 sticky 绑定
         let mut throttled_in_request: Vec<u64> = Vec::new();
 
+        let mut cred_attempts = HashMap::new();
         for attempt in 0..max_retries {
+            let retry_scope = self.retry_scope(None, bound_ids, &cred_attempts);
+            if retry_scope.as_ref().is_some_and(Vec::is_empty) {
+                break;
+            }
+            let scope = retry_scope.as_deref().unwrap_or(bound_ids);
             // 获取调用上下文（MCP 不涉及模型选择，但同样应用 sticky 路由）
             let ctx = match self
                 .token_manager
                 .acquire_context_sticky(
                     None,
-                    bound_ids,
+                    scope,
                     continuation_id.as_deref(),
                     &throttled_in_request,
                 )
@@ -101,14 +110,24 @@ impl KiroProvider {
             {
                 Ok(c) => c,
                 Err(e) => {
-                    last_error = Some(e);
-                    continue;
+                    if let Some(delay) = self.token_manager.pool_cooldown(None, bound_ids) {
+                        return Err(UpstreamThrottled {
+                            message: "429: all eligible accounts cooling down".into(),
+                            retry_after: Some(delay),
+                            account_level: true,
+                        }
+                        .into());
+                    }
+                    if scope == bound_ids || last_error.is_none() {
+                        last_error = Some(e);
+                    }
+                    break;
                 }
             };
 
             // RPM 硬限制：精确等待或多账号时 skip（先于并发 permit 获取，避免等待期间占用账号级并发槛位）
             let rpm_ok = self.wait_for_rpm_gate(ctx.id, " (mcp)").await;
-            if !rpm_ok && !small_pool {
+            if !rpm_ok {
                 tracing::info!(
                     "[RPM-GATE] credential={} RPM 满（MCP），跳过切换下一账号",
                     ctx.id
@@ -120,21 +139,30 @@ impl KiroProvider {
                 if !throttled_in_request.contains(&ctx.id) {
                     throttled_in_request.push(ctx.id);
                 }
-                last_error = Some(anyhow::anyhow!(
-                    "RPM limit exceeded for credential {}",
-                    ctx.id
-                ));
+                let error = self.local_rpm_error(ctx.id);
+                if small_pool {
+                    return Err(error);
+                }
+                last_error = Some(error);
                 continue;
             }
 
             // 获取单账号并发 permit（非 sleep 的 continue/Err 分支依赖 _cred_permit 随作用域结束隐式释放；
             // 仅进入 sleep 退避的分支需要显式 drop，以便退避等待期间归还槛位）
             let _cred_permit = self.semaphore_for(ctx.id).acquire_owned().await?;
+            if !self
+                .token_manager
+                .ready_to_send(ctx.id, ctx.identity_version)
+            {
+                continue;
+            }
+            let cred_attempt = next_cred_attempt(&mut cred_attempts, ctx.id);
 
             let url = self.mcp_url_for(&ctx.credentials);
-            let headers = match self.build_mcp_headers(&ctx, attempt) {
+            let headers = match self.build_mcp_headers(&ctx, cred_attempt) {
                 Ok(h) => h,
                 Err(e) => {
+                    Self::avoid_on_retry(&mut throttled_in_request, ctx.id);
                     last_error = Some(e);
                     continue;
                 }
@@ -144,18 +172,38 @@ impl KiroProvider {
             let client = match self.client_for(&ctx.credentials, false) {
                 Ok(c) => c,
                 Err(e) => {
+                    Self::avoid_on_retry(&mut throttled_in_request, ctx.id);
                     last_error = Some(e);
                     continue;
                 }
             };
             let effective_mcp_body = Self::rewrite_profile_arn(request_body, &ctx.credentials);
-            let response = match client
-                .post(&url)
-                .headers(headers)
-                .body(effective_mcp_body)
-                .send()
+            if self.rpm_tracker.as_ref().is_some_and(|r| {
+                !r.try_record_credential(ctx.id, self.token_manager.max_rpm_of(ctx.id).unwrap_or(0))
+            }) {
+                Self::avoid_on_retry(&mut throttled_in_request, ctx.id);
+                let error = self.local_rpm_error(ctx.id);
+                if small_pool {
+                    return Err(error);
+                }
+                last_error = Some(error);
+                continue;
+            }
+            let admission_limit = std::time::Duration::from_secs(180);
+            let sending = async {
+                let response = client
+                    .post(&url)
+                    .headers(headers)
+                    .body(effective_mcp_body)
+                    .send()
+                    .await?;
+                super::admission::admit_mcp(response).await
+            };
+            let result = tokio::time::timeout(admission_limit, sending)
                 .await
-            {
+                .map_err(|_| anyhow::anyhow!("Upstream timed out before admitting request"))
+                .and_then(|r| r);
+            let response = match result {
                 Ok(resp) => resp,
                 Err(e) => {
                     tracing::warn!(
@@ -164,7 +212,12 @@ impl KiroProvider {
                         max_retries,
                         e
                     );
-                    last_error = Some(e.into());
+                    Self::avoid_on_retry(&mut throttled_in_request, ctx.id);
+                    if !small_pool {
+                        self.token_manager
+                            .back_off_transport(ctx.id, ctx.identity_version);
+                    }
+                    last_error = Some(e);
                     if attempt + 1 < max_retries {
                         drop(_cred_permit);
                         sleep(Self::retry_delay(attempt)).await;
@@ -177,19 +230,23 @@ impl KiroProvider {
 
             // 成功响应
             if status.is_success() {
-                self.token_manager.report_success(ctx.id);
-                if let Some(rpm) = &self.rpm_tracker {
-                    rpm.record_credential(ctx.id);
-                }
+                self.token_manager
+                    .report_success(ctx.id, ctx.identity_version);
+                self.token_manager
+                    .sticky_succeeded(continuation_id.as_deref(), ctx.id);
+                let response = super::admission::hold_capacity(response, _permit, _cred_permit);
                 return Ok((response, ctx.id));
             }
 
             // 失败响应
+            let failure_headers = response.headers().clone();
             let body = response.text().await.unwrap_or_default();
 
             // 402（IDE 形态）/ 400（cliProtocol 形态）额度用尽
             if Self::is_quota_exhausted_response(status.as_u16(), &body) {
-                let has_available = self.token_manager.report_quota_exhausted(ctx.id);
+                let has_available = self
+                    .token_manager
+                    .report_quota_for_identity(ctx.id, ctx.identity_version);
                 if !has_available {
                     // 全局无可用账号：必须走 describe_unavailable 产出带
                     // QUOTA_EXHAUSTED_ALL_MARKER 的文案，否则这条错误串在
@@ -231,6 +288,7 @@ impl KiroProvider {
 
             // 401/403 账号问题
             if matches!(status.as_u16(), 401 | 403) {
+                Self::avoid_on_retry(&mut throttled_in_request, ctx.id);
                 let has_available = self.token_manager.report_failure(ctx.id);
                 if let Some(ref store) = self.failure_log_store {
                     store.record(ctx.id, "mcp", status.as_u16(), &body);
@@ -244,6 +302,8 @@ impl KiroProvider {
 
             // 429 Too Many Requests - 限流：驱逐 sticky cache + rotation bias 轮转
             if status.as_u16() == 429 {
+                let account_level = Self::is_account_rate_limited(&body);
+                let retry_after = Self::upstream_retry_after(&failure_headers, &body);
                 tracing::warn!(
                     "MCP 请求失败（上游限流，{}重试，尝试 {}/{}）: {} {}",
                     if small_pool {
@@ -256,6 +316,14 @@ impl KiroProvider {
                     status,
                     body
                 );
+                let action = self.account_backoff(
+                    ctx.id,
+                    ctx.identity_version,
+                    small_pool,
+                    account_level,
+                    retry_after,
+                    attempt,
+                );
                 self.token_manager.report_throttled(ctx.id);
                 self.token_manager.report_throttled_for_rotation(ctx.id);
                 if let Some(cid) = continuation_id.as_deref() {
@@ -267,17 +335,33 @@ impl KiroProvider {
                 if let Some(ref store) = self.throttle_log_store {
                     store.record(ctx.id, "mcp", status.as_u16(), &body, None);
                 }
-                last_error = Some(anyhow::anyhow!("MCP 请求失败: {} {}", status, body));
+                last_error = Some(
+                    UpstreamThrottled {
+                        message: format!("MCP: {status} {body}"),
+                        retry_after: retry_after.filter(|_| small_pool),
+                        account_level,
+                    }
+                    .into(),
+                );
                 if attempt + 1 < max_retries {
-                    let delay = Self::throttle_delay(attempt);
-                    drop(_cred_permit);
-                    sleep(delay).await;
+                    match action {
+                        ThrottleAction::Retry(delay) => {
+                            drop(_cred_permit);
+                            sleep(delay).await;
+                        }
+                        ThrottleAction::GiveUp => break,
+                    }
                 }
                 continue;
             }
 
             // 408/5xx - 瞬态上游错误
             if status.as_u16() == 408 || status.is_server_error() {
+                if !small_pool {
+                    self.token_manager
+                        .back_off_transport(ctx.id, ctx.identity_version);
+                }
+                Self::avoid_on_retry(&mut throttled_in_request, ctx.id);
                 tracing::warn!(
                     "MCP 请求失败（上游瞬态错误，尝试 {}/{}）: {} {}",
                     attempt + 1,

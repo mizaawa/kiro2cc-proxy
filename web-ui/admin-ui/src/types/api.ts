@@ -50,6 +50,7 @@ export interface CredentialStatusItem {
   reserveCredits?: number
   healthStatus: 'healthy' | 'warning' | 'degraded' | 'unhealthy' | 'disabled'
   throttleCount: number
+  cooldownSeconds?: number
   /**
    * 禁用原因；与 `disabled` 配套使用。
    * - quota_exceeded：上游 402 MONTHLY_REQUEST_COUNT 触发，跨自然月自动恢复

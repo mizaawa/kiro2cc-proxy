@@ -1,13 +1,12 @@
 # Rust build artifacts
 target/
-Cargo.lock
 
 # Node.js dependencies and build artifacts
-admin-ui/node_modules/
-admin-ui/dist/
-admin-ui/pnpm-lock.yaml
-admin-ui/tsconfig.tsbuildinfo
-admin-ui/.vite/
+**/node_modules/
+web-ui/*/dist/
+web-ui/*/tsconfig.tsbuildinfo
+web-ui/*/.vite/
+**/__pycache__/
 
 # Version control
 .git/

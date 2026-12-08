@@ -530,7 +530,7 @@ docker compose pull
 docker compose up -d
 ```
 
-仅更新镜像时可省略 `git pull`。仓库 Compose 默认使用 `ghcr.io/mizaawa/kiro2cc-proxy:latest`。例如，要让已有部署固定到 `v3.6.10`，请在部署目录的 `.env` 中设置 `IMAGE_OWNER=mizaawa` 和 `IMAGE_TAG=v3.6.10`（各占一行）。拉取前运行 `docker compose config --images` 核对实际地址，避免 shell 环境变量覆盖 `.env`。
+仅更新镜像时可省略 `git pull`。仓库 Compose 默认使用 `ghcr.io/mizaawa/kiro2cc-proxy:latest`。例如，要让已有部署固定到 `v3.6.12`，请在部署目录的 `.env` 中设置 `IMAGE_OWNER=mizaawa` 和 `IMAGE_TAG=v3.6.12`（各占一行）。拉取前运行 `docker compose config --images` 核对实际地址，避免 shell 环境变量覆盖 `.env`。
 
 ### 方式三：systemd 一键安装
 
@@ -681,7 +681,11 @@ bash start_server.sh restart   # 重启
 
 `priority` 数值越小优先级越高，单账号最多重试 3 次，单请求最多重试 9 次，自动故障转移。
 
-`maxRpm` 是账号级每分钟请求上限（`0` 或缺省表示不限），超出时该账号的请求排队等待。在「账号管理 → 编辑账号」中设置，保存后立即生效，并写入 `credentials.json`。
+`maxRpm` 是每个账号每分钟允许发出的上游请求数（`0` 或缺省不限）。在「账号管理 → 编辑账号」保存即生效。并发请求和重试各占一个名额；短暂排队后仍无名额时，在绑定范围内改选账号，单账号则返回 `429` 与 `Retry-After`。
+
+月额度耗尽会标为「额度已用尽」，与临时限流、连接失败和 5xx 分开处理。Messages、Claude Code、Chat、Responses 及搜索共用现有账号调度器：换号不会绕过 API Key 绑定、模型选路或保留额度。上游发出文本、思考或工具调用后，同一轮不再重放。
+
+关闭**出站缓存模拟**会恢复原始统计，不等于清除缓存。要让客户端看到零读、零写，请开启模拟并只保留一条 `0% / 0%` 规则。OpenAI 的 `cached_tokens` 只表示读取；缓存写入包含在总输入中，不单列。本站账本不使用模拟统计。
 
 ### 多端点负载均衡（v2.8.7+）
 

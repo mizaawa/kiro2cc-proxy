@@ -21,6 +21,70 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn transient_cooldown_preserves_sticky_until_real_acceptance() {
+        let m = MultiTokenManager::new(
+            Config::default(),
+            vec![make_valid_cred("a"), make_valid_cred("b")],
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let first = m
+            .acquire_context_sticky(None, &[], Some("affinity"), &[])
+            .await
+            .unwrap();
+        m.cool_account(
+            first.id,
+            first.identity_version,
+            std::time::Duration::from_secs(60),
+        );
+        m.report_sticky_throttled("affinity", first.id);
+        let replacement = m
+            .acquire_context_sticky(None, &[], Some("affinity"), &[])
+            .await
+            .unwrap();
+        assert_ne!(replacement.id, first.id);
+        m.sticky_succeeded(Some("affinity"), replacement.id);
+        assert_eq!(m.sticky_cache.lock()["affinity"].credential_id, first.id);
+        assert_eq!(m.sticky_cache.lock()["affinity"].consecutive_throttles, 1);
+    }
+
+    #[tokio::test]
+    async fn retry_without_session_keeps_scope_and_skips_cooling_identity() {
+        let m = MultiTokenManager::new(
+            Config::default(),
+            vec![make_valid_cred("a"), make_valid_cred("b")],
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            m.acquire_context_sticky(None, &[], None, &[1])
+                .await
+                .unwrap()
+                .id,
+            2
+        );
+        m.cool_account(1, 0, std::time::Duration::from_secs(20));
+        assert!(
+            m.acquire_context_sticky(None, &[1], None, &[1])
+                .await
+                .is_err()
+        );
+        assert!(m.pool_cooldown(None, &[1]).is_some());
+        assert!(m.pool_cooldown(None, &[]).is_none());
+        assert_eq!(
+            m.acquire_context_sticky(None, &[], Some("session"), &[])
+                .await
+                .unwrap()
+                .id,
+            2
+        );
+    }
+
+    #[tokio::test]
     async fn test_sticky_cache_no_continuation_id_falls_back() {
         let config = Config::default();
         let manager =
@@ -191,11 +255,16 @@ pub(crate) mod tests {
             .unwrap();
 
         assert!(!manager.report_sticky_throttled("session-reset", ctx.id));
-        // 一次成功命中即清零，避免跨越较长时间的零散限流累积成解绑
+        // 单纯选中不能清零；上游接受后才清零，避免跨越较长时间的零散限流累积成解绑
         manager
             .acquire_context_sticky(None, &[], Some("session-reset"), &[])
             .await
             .unwrap();
+        assert_eq!(
+            manager.sticky_cache.lock()["session-reset"].consecutive_throttles,
+            1
+        );
+        manager.sticky_succeeded(Some("session-reset"), ctx.id);
         assert_eq!(
             manager
                 .sticky_cache

@@ -9,6 +9,62 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 impl MultiTokenManager {
+    pub(crate) fn ready_to_send(&self, id: u64, version: u64) -> bool {
+        self.entries
+            .lock()
+            .iter()
+            .any(|e| e.id == id && e.identity_version == version && e.routable())
+    }
+
+    pub(crate) fn cool_account(&self, id: u64, version: u64, delay: std::time::Duration) {
+        // Bound untrusted durations, and never shorten an existing cooldown.
+        let until = Instant::now() + delay.min(std::time::Duration::from_secs(86400));
+        if let Some(e) = self
+            .entries
+            .lock()
+            .iter_mut()
+            .find(|e| e.id == id && !e.disabled && e.identity_version == version)
+        {
+            e.cooldown_until = Some(e.cooldown_until.map_or(until, |old| old.max(until)));
+        }
+    }
+
+    pub(crate) fn back_off_transport(&self, id: u64, version: u64) {
+        if let Some(e) = self
+            .entries
+            .lock()
+            .iter_mut()
+            .find(|e| e.id == id && e.identity_version == version && !e.disabled)
+        {
+            e.unreachable_until = Some(Instant::now() + std::time::Duration::from_secs(2));
+        }
+    }
+
+    pub(crate) fn pool_cooldown(
+        &self,
+        model: Option<&str>,
+        scope: &[u64],
+    ) -> Option<std::time::Duration> {
+        let entries = self.entries.lock();
+        let pool = self.model_pool(&entries, model, scope);
+        let now = Instant::now();
+        let mut earliest = None;
+        for e in pool {
+            let left = e.cooldown_until?.checked_duration_since(now)?;
+            earliest = Some(earliest.map_or(left, |old: std::time::Duration| old.min(left)));
+        }
+        earliest
+    }
+
+    pub(crate) fn sticky_succeeded(&self, cid: Option<&str>, id: u64) {
+        if let Some(cid) = cid
+            && let Some(e) = self.sticky_cache.lock().get_mut(cid)
+            && e.credential_id == id
+        {
+            e.consecutive_throttles = 0;
+        }
+    }
+
     /// 报告指定账号被限流（429 响应）
     pub fn report_throttled(&self, id: u64) {
         let mut entries = self.entries.lock();
@@ -40,10 +96,13 @@ impl MultiTokenManager {
     ///
     /// # Arguments
     /// * `id` - 账号 ID（来自 CallContext）
-    pub fn report_success(&self, id: u64) {
+    pub fn report_success(&self, id: u64, version: u64) {
         {
             let mut entries = self.entries.lock();
-            if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
+            if let Some(entry) = entries
+                .iter_mut()
+                .find(|e| e.id == id && e.identity_version == version && !e.disabled)
+            {
                 entry.failure_count = 0;
                 entry.success_count += 1;
                 entry.rotation_bias = 0;
@@ -275,7 +334,19 @@ impl MultiTokenManager {
     /// - 立即禁用该账号（不等待连续失败阈值）
     /// - 切换到下一个可用账号继续重试
     /// - 返回是否还有可用账号
+    #[cfg(test)]
     pub fn report_quota_exhausted(&self, id: u64) -> bool {
+        let version = self
+            .entries
+            .lock()
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| e.identity_version)
+            .unwrap_or(0);
+        self.report_quota_for_identity(id, version)
+    }
+
+    pub(crate) fn report_quota_for_identity(&self, id: u64, version: u64) -> bool {
         let result = {
             let mut entries = self.entries.lock();
             let mut current_id = self.current_id.lock();
@@ -285,17 +356,29 @@ impl MultiTokenManager {
                 None => return entries.iter().any(|e| !e.disabled),
             };
 
-            if entry.disabled {
+            if entry.disabled || entry.identity_version != version {
                 return entries.iter().any(|e| !e.disabled);
             }
 
             let now = Utc::now();
-            entry.disabled = true;
-            entry.disabled_reason = Some(DisabledReason::QuotaExceeded);
-            entry.last_used_at = Some(now.to_rfc3339());
-            entry.quota_exhausted_at = Some(now);
-            // 设为阈值，便于在管理面板中直观看到该账号已不可用
-            entry.failure_count = MAX_FAILURES_PER_CREDENTIAL;
+            let reset = self
+                .balance_snapshots
+                .lock()
+                .get(&id)
+                .filter(|s| s.identity_version == version)
+                .and_then(|snapshot| {
+                    if let super::super::types::BalanceSnapshotState::Known {
+                        next_reset_at: Some(seconds),
+                        ..
+                    } = snapshot.state
+                        && seconds.is_finite()
+                    {
+                        return chrono::DateTime::from_timestamp(seconds as i64, 0)
+                            .filter(|t| *t > now);
+                    }
+                    None
+                });
+            entry.mark_quota_exhausted(now, reset);
 
             tracing::error!(
                 "账号 #{} 额度已用尽（MONTHLY_REQUEST_COUNT），已被禁用（{} 后的自然月将自动恢复）",

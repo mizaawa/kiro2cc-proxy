@@ -222,6 +222,10 @@ impl StreamContext {
         }
     }
 
+    pub(crate) fn round_identity(&self) -> Option<(u64, u64)> {
+        self.round_credential_id.zip(self.round_identity_version)
+    }
+
     /// 切换到桥接续流新轮次的实际账号 ID 与身份版本号（先结算上一轮未提交的 credits）
     pub fn set_round_credential(&mut self, credential_id: u64, identity_version: u64) {
         self.flush_current_round_credits();

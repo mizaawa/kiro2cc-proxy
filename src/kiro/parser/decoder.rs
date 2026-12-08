@@ -358,7 +358,6 @@ impl EventStreamDecoder {
     }
 
     /// 获取缓冲区中待处理的字节数
-    #[cfg(test)]
     pub fn buffer_len(&self) -> usize {
         self.buffer.len()
     }

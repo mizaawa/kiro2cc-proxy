@@ -608,20 +608,6 @@ pub(crate) fn body_dummy_bytes() -> reqwest::Body {
     reqwest::Body::from(Bytes::new())
 }
 
-/// 非流式降级收尾前，为 pending_search 队列中尚未执行的搜索补发空结果块
-///
-/// 三个 `break 'rounds` 降级路径（序列化失败/响应读取失败/续请求发起失败）共
-/// 用：队列中每条 pending 的 `server_tool_use` 块均已进入 visibility_blocks，
-/// 缺对应结果块会破坏 server_tool_use / web_search_tool_result 成对不变量。
-pub(crate) fn flush_unpaired_search_blocks(
-    pending_search: &mut VecDeque<PendingSearch>,
-    visibility_blocks: &mut Vec<serde_json::Value>,
-) {
-    for leftover in pending_search.drain(..) {
-        visibility_blocks.push(build_web_search_result_block(&leftover.tool_use_id, &None));
-    }
-}
-
 /// 将 MCP 搜索结果转换为 `web_search_tool_result` 块的 content 数组
 ///
 /// 流式 `build_web_search_result_events` 与非流式 `build_web_search_result_block`

@@ -139,7 +139,12 @@ fn test_is_quota_exhausted_response_rejects_other_400() {
 #[test]
 fn test_is_quota_exhausted_response_rejects_other_status() {
     let body = r#"{"reason":"MONTHLY_REQUEST_COUNT"}"#;
-    assert!(!KiroProvider::is_quota_exhausted_response(429, body));
+    assert!(KiroProvider::is_quota_exhausted_response(429, body));
+    assert!(KiroProvider::is_quota_exhausted_response(403, body));
+    assert!(!KiroProvider::is_quota_exhausted_response(
+        429,
+        r#"{"message":"MONTHLY_REQUEST_COUNT"}"#
+    ));
     assert!(!KiroProvider::is_quota_exhausted_response(500, body));
 }
 
@@ -878,30 +883,30 @@ fn pool_provider(disabled_flags: &[bool]) -> KiroProvider {
 #[test]
 fn test_retry_pool_size_excludes_disabled_credentials() {
     let provider = pool_provider(&[false, true, true]);
-    assert_eq!(provider.retry_pool_size(&[]), 1);
+    assert_eq!(provider.retry_pool_size(None, &[]), 1);
 }
 
 #[test]
 fn test_retry_pool_size_at_least_one_when_all_disabled() {
     let provider = pool_provider(&[true, true]);
-    assert_eq!(provider.retry_pool_size(&[]), 1);
+    assert_eq!(provider.retry_pool_size(None, &[]), 1);
 }
 
 #[test]
 fn test_retry_pool_size_bound_ids_count_only_enabled() {
     let provider = pool_provider(&[false, false, false]);
-    assert_eq!(provider.retry_pool_size(&[1, 2]), 2);
-    assert_eq!(provider.retry_pool_size(&[]), 3);
+    assert_eq!(provider.retry_pool_size(None, &[1, 2]), 2);
+    assert_eq!(provider.retry_pool_size(None, &[]), 3);
 
     // 绑定 [1,2,3]，仅账号 1 启用：预算按 1 个账号算
     let provider = pool_provider(&[false, true, true]);
-    assert_eq!(provider.retry_pool_size(&[1, 2, 3]), 1);
+    assert_eq!(provider.retry_pool_size(None, &[1, 2, 3]), 1);
 }
 
 #[test]
 fn test_retry_pool_size_bound_ids_all_disabled_at_least_one() {
     let provider = pool_provider(&[true, true]);
-    assert_eq!(provider.retry_pool_size(&[1, 2]), 1);
+    assert_eq!(provider.retry_pool_size(None, &[1, 2]), 1);
 }
 
 #[test]
@@ -1047,10 +1052,10 @@ fn test_throttle_action_branches() {
         other => panic!("{other:?}"),
     }
     // 多账号池：不因等待提示放弃，继续切换账号
-    match act(false, true, Some(Duration::from_secs(60)), 0) {
-        ThrottleAction::Retry(d) => assert!(d >= Duration::from_millis(2000), "{d:?}"),
-        other => panic!("{other:?}"),
-    }
+    assert_eq!(
+        act(false, true, Some(Duration::from_secs(60)), 0),
+        ThrottleAction::Retry(Duration::ZERO)
+    );
 }
 
 fn token_cred() -> KiroCredentials {

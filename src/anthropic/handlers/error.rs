@@ -93,6 +93,9 @@ pub(crate) fn map_provider_error_with_context(
     // "MONTHLY_REQUEST_COUNT" 会在"单账号耗尽、其余账号仍可用"时被误判为全部耗尽。
     // 额度当月不会恢复，必须返回 402 而非 5xx/429 —— 否则 Claude Code 等客户端会
     // 判定为 temporary 故障并反复重试，定时任务会整轮空转。
+    if err_str == "quota_exhausted_after_output" {
+        return (StatusCode::PAYMENT_REQUIRED, Json(ErrorResponse::new("quota_exceeded_error", "The selected account exhausted its monthly quota after generation started. The request was not replayed."))).into_response();
+    }
     if err_str.contains(QUOTA_EXHAUSTED_ALL_MARKER) {
         tracing::error!(error = %err, "上游额度耗尽：返回 402 告知客户端不可重试");
         return (

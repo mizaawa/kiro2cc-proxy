@@ -166,7 +166,7 @@ impl ResponsesStreamConverter {
         self.finished = true;
 
         if self.is_compaction {
-            return self.finish_compaction(frames);
+            self.finish_compaction(&mut frames);
         }
 
         let status = if self.truncated {
@@ -186,7 +186,7 @@ impl ResponsesStreamConverter {
 
     /// 压缩模式收尾：从已累积的 completed_items 中提取文本摘要，
     /// 构造单个 `type: "compaction"` output item 的 added/done 事件对并下发。
-    fn finish_compaction(&mut self, mut frames: Vec<String>) -> Vec<String> {
+    fn finish_compaction(&mut self, frames: &mut Vec<String>) {
         let summary = self
             .completed_items
             .iter()
@@ -242,10 +242,6 @@ impl ResponsesStreamConverter {
             "response.output_item.done",
             json!({"output_index": cmp_output_index, "item": cmp_item}),
         ));
-
-        let snapshot = self.snapshot("completed");
-        frames.push(self.event("response.completed", json!({"response": snapshot})));
-        frames
     }
 
     /// 仍打开的 item 按 output_index 升序补齐收尾事件

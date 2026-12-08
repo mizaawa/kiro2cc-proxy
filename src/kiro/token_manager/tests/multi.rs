@@ -130,7 +130,7 @@ pub(crate) mod tests {
         manager.report_failure(1);
 
         // 成功后重置计数（使用 ID 1）
-        manager.report_success(1);
+        manager.report_success(1, 0);
 
         // 再失败两次不会禁用
         manager.report_failure(1);
