@@ -1,9 +1,10 @@
 // Copyright (c) 2026 Harllan He. Licensed under MIT.
 //! 流式部分：Anthropic SSE → OpenAI `chat.completion.chunk` SSE 转换状态机
 
+use crate::openai::usage::Usage;
 use serde_json::{Value, json};
 
-use super::nonstream::{convert_usage, map_finish_reason, new_completion_id, unix_now};
+use super::nonstream::{map_finish_reason, new_completion_id, unix_now};
 
 /// Anthropic `content_block_delta` 中允许透传的 `delta.type` 白名单
 ///
@@ -34,7 +35,7 @@ pub(crate) struct ChatStreamConverter {
     tool_index_by_block: std::collections::HashMap<i64, usize>,
     next_tool_index: usize,
     finish_reason: &'static str,
-    usage: Option<Value>,
+    usage: Usage,
 }
 
 impl ChatStreamConverter {
@@ -50,14 +51,17 @@ impl ChatStreamConverter {
             tool_index_by_block: std::collections::HashMap::new(),
             next_tool_index: 0,
             finish_reason: "stop",
-            usage: None,
+            usage: Usage::default(),
         }
     }
 
     /// 处理一个上游事件，返回待下发的 SSE 帧
     pub(crate) fn on_event(&mut self, name: &str, data: &Value) -> Vec<String> {
         match name {
-            "message_start" => self.ensure_role_frame(),
+            "message_start" => {
+                self.usage.update(data.pointer("/message/usage"));
+                self.ensure_role_frame()
+            }
             "content_block_start" => self.on_block_start(data),
             "content_block_delta" => self.on_block_delta(data),
             // 块级收尾在 OpenAI 协议里没有对应事件
@@ -70,9 +74,7 @@ impl ChatStreamConverter {
                 {
                     self.finish_reason = map_finish_reason(Some(reason));
                 }
-                if let Some(usage) = data.get("usage") {
-                    self.usage = Some(convert_usage(Some(usage)));
-                }
+                self.usage.update(data.get("usage"));
                 Vec::new()
             }
             "message_stop" => self.finish(),
@@ -103,8 +105,7 @@ impl ChatStreamConverter {
         }
 
         if self.include_usage {
-            let usage = self.usage.clone().unwrap_or_else(|| convert_usage(None));
-            frames.push(self.frame_with_usage(usage));
+            frames.push(self.frame_with_usage(self.usage.chat()));
         }
 
         self.done_sent = true;
@@ -267,16 +268,17 @@ impl ChatStreamConverter {
     }
 
     fn frame(&self, choices: Value) -> String {
-        format!(
-            "data: {}\n\n",
-            json!({
-                "id": self.id,
-                "object": "chat.completion.chunk",
-                "created": self.created,
-                "model": self.model,
-                "choices": choices,
-            })
-        )
+        let mut chunk = json!({
+            "id": self.id,
+            "object": "chat.completion.chunk",
+            "created": self.created,
+            "model": self.model,
+            "choices": choices,
+        });
+        if self.include_usage {
+            chunk["usage"] = Value::Null;
+        }
+        format!("data: {chunk}\n\n")
     }
 
     fn frame_with_usage(&self, usage: Value) -> String {

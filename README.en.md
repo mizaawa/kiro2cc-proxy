@@ -872,6 +872,8 @@ curl http://127.0.0.1:5678/v1/messages \
 
 ## 🧬 Codex CLI / OpenAI SDK Integration
 
+**Reading cache usage:** Chat reports hits in `usage.prompt_tokens_details.cached_tokens`; Responses uses `usage.input_tokens_details.cached_tokens`. Only reads are hits. Writes are already included in total input. For streaming Chat, send `"stream_options":{"include_usage":true}` and read the empty-`choices` chunk just before `[DONE]`. For streaming Responses, read `response.usage` on `response.completed` or `response.incomplete`. Error termination does not emit success usage. Outbound rules redistribute existing cache tokens; when the original read and write counts are both zero, enabling a rule does not create a hit.
+
 In addition to the Anthropic protocol, the proxy also exposes two OpenAI-compatible endpoints, so you can drive Codex CLI or any OpenAI SDK client with your Kiro quota. Both endpoints work by "translate + forward": the request is converted to Anthropic format and reuses the full `/v1/messages` downstream pipeline (multi-account failover, RPM counting, usage tracking, rate limiting), then the response is converted back to OpenAI format.
 
 ### Codex CLI Setup

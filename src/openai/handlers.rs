@@ -230,7 +230,7 @@ async fn forward_and_wrap(
         identity,
         addr,
         headers,
-        &anthropic_body,
+        anthropic_body,
         structured_output,
     )
     .await;
@@ -272,19 +272,10 @@ fn forward_to_anthropic(
     identity: Option<Extension<ApiKeyContext>>,
     addr: SocketAddr,
     headers: HeaderMap,
-    anthropic_body: &Value,
+    anthropic_body: Value,
     structured_output: bool,
 ) -> impl std::future::Future<Output = Response> + use<> {
-    // OpenAI 协议是自动前缀缓存：断点记账开启时补顶层自动缓存标记（见 ensure_auto_cache_control）
-    // 只有开启时才需要可变副本；默认关闭路径不做整包深拷贝
-    // Value 一定可序列化，unwrap_or_default 只为避免 panic 路径
-    let bytes = if state.breakpoint_cache.is_some() {
-        let mut owned = anthropic_body.clone();
-        crate::cache::breakpoint::ensure_auto_cache_control(&mut owned);
-        Bytes::from(serde_json::to_vec(&owned).unwrap_or_default())
-    } else {
-        Bytes::from(serde_json::to_vec(anthropic_body).unwrap_or_default())
-    };
+    let bytes = anthropic_request_bytes(anthropic_body, state.breakpoint_cache.is_some());
     let mut headers = headers;
     if structured_output {
         // 结构化输出会被客户端直接解析 JSON，通知下游不要追加 credits 汇总行
@@ -294,6 +285,15 @@ fn forward_to_anthropic(
         );
     }
     post_messages(State(state), identity, ConnectInfo(addr), headers, bytes)
+}
+
+/// OpenAI 请求没有 Anthropic 断点。只有开启本地断点记账时才补自动缓存标记；
+/// 出站拆分开关不改变前缀是否可缓存。直接使用转换器交出的请求，避免克隆整段对话。
+fn anthropic_request_bytes(mut body: Value, breakpoint_accounting: bool) -> Bytes {
+    if breakpoint_accounting {
+        crate::cache::breakpoint::ensure_auto_cache_control(&mut body);
+    }
+    Bytes::from(serde_json::to_vec(&body).expect("serde_json::Value serializes to JSON"))
 }
 
 fn is_event_stream(headers: &HeaderMap) -> bool {
@@ -404,3 +404,7 @@ fn stream_openai_response(body: Body, converter: Box<dyn StreamConverter + Send>
         .body(Body::from_stream(out))
         .expect("构造 SSE 响应不会失败")
 }
+
+#[cfg(test)]
+#[path = "usage_tests.rs"]
+mod usage_tests;

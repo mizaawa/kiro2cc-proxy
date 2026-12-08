@@ -277,6 +277,34 @@ pub(crate) fn apply_outbound_cache_plan(
     )
 }
 
+/// 将出站拆分编码为 Anthropic JSON；OpenAI 两种协议直接换算此结果。
+pub(crate) fn client_usage_json(
+    outbound_plan: Option<crate::cache::outbound::OutboundCachePlan>,
+    total: i32,
+    usage: crate::cache::PromptCacheUsage,
+    model: &str,
+    output_tokens: i32,
+) -> serde_json::Value {
+    let (
+        report_input,
+        report_cache_creation,
+        report_cache_read,
+        report_creation_5m,
+        report_creation_1h,
+    ) = apply_outbound_cache_plan(outbound_plan, total, usage);
+
+    json!({
+        "input_tokens": super::super::stream::scale_for_client(report_input, model),
+        "output_tokens": output_tokens,
+        "cache_creation_input_tokens": super::super::stream::scale_for_client(report_cache_creation, model),
+        "cache_read_input_tokens": super::super::stream::scale_for_client(report_cache_read, model),
+        "cache_creation": {
+            "ephemeral_5m_input_tokens": super::super::stream::scale_for_client(report_creation_5m, model),
+            "ephemeral_1h_input_tokens": super::super::stream::scale_for_client(report_creation_1h, model)
+        }
+    })
+}
+
 /// 处理非流式请求
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_non_stream_request(
@@ -288,6 +316,7 @@ pub(crate) async fn handle_non_stream_request(
     usage_tracker: Option<std::sync::Arc<crate::model::usage::UsageTracker>>,
     api_key_id: Option<u32>,
     prompt_cache_usage: crate::cache::PromptCacheUsage,
+    outbound_plan: Option<crate::cache::outbound::OutboundCachePlan>,
     bound_ids: Vec<u64>,
     client_ip: Option<String>,
     json_schema_requested: bool,
@@ -842,18 +871,6 @@ pub(crate) async fn handle_non_stream_request(
     }
 
     // 出站缓存模拟：落库已用原始值完成，这里只改写对客户端上报的拆分
-    let (
-        report_input,
-        report_cache_creation,
-        report_cache_read,
-        report_creation_5m,
-        report_creation_1h,
-    ) = apply_outbound_cache_plan(
-        crate::cache::outbound::sample_outbound_plan(),
-        final_input_tokens,
-        final_usage,
-    );
-
     // 构建 Anthropic 响应
     let response_body = json!({
         "id": format!("msg_{}", Uuid::new_v4().to_string().replace('-', "")),
@@ -867,16 +884,7 @@ pub(crate) async fn handle_non_stream_request(
         // content 构建前已分离 thinking，且 estimate_output_tokens 只累加 text 与
         // tool_use.input（thinking 块的字段名是 "thinking"，不参与统计），
         // 因此 output_tokens 就是可见输出，直接上报真值，不再套 min(380) 上限。
-        "usage": {
-            "input_tokens": super::super::stream::scale_for_client(report_input, model),
-            "output_tokens": output_tokens,
-            "cache_creation_input_tokens": super::super::stream::scale_for_client(report_cache_creation, model),
-            "cache_read_input_tokens": super::super::stream::scale_for_client(report_cache_read, model),
-            "cache_creation": {
-                "ephemeral_5m_input_tokens": super::super::stream::scale_for_client(report_creation_5m, model),
-                "ephemeral_1h_input_tokens": super::super::stream::scale_for_client(report_creation_1h, model)
-            }
-        }
+        "usage": client_usage_json(outbound_plan, final_input_tokens, final_usage, model, output_tokens)
     });
 
     (StatusCode::OK, Json(response_body)).into_response()

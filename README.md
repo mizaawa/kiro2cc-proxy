@@ -907,6 +907,8 @@ curl http://127.0.0.1:5678/v1/messages \
 
 ## 🧬 接入 Codex CLI / OpenAI SDK
 
+**缓存统计怎么看：** Chat 读取 `usage.prompt_tokens_details.cached_tokens`，Responses 读取 `usage.input_tokens_details.cached_tokens`。它们只表示**缓存读取**；缓存写入已计入总输入，不另列为命中。Chat 流式需要传 `"stream_options":{"include_usage":true}`，统计在 `[DONE]` 前的空 `choices` 帧；Responses 流式在 `response.completed` 或 `response.incomplete` 的 `response.usage`。错误终止不补成功统计。出站规则只重新分配已有缓存；原始读取和写入都是 0 时，开启规则也不会产生缓存命中。
+
 除 Anthropic 协议外，代理同时提供两个 OpenAI 兼容端点，因此可以直接用 Kiro 额度驱动 Codex CLI 或任意 OpenAI SDK 客户端。两个端点都是"翻译 + 转发"：请求转成 Anthropic 格式后复用 `/v1/messages` 的完整下游链路（多账号故障转移、RPM 计数、用量统计、限流处理），响应再转回 OpenAI 格式。
 
 ### 接入 Codex CLI

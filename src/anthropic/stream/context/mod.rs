@@ -181,12 +181,11 @@ impl StreamContext {
             round_identity_version: None,
             round_metering_usage: None,
             settled_metering_total: 0.0,
-            outbound_cache_plan: crate::cache::outbound::sample_outbound_plan(),
+            outbound_cache_plan: None,
         }
     }
 
-    /// 覆盖出站缓存模拟方案（测试用：不经全局配置，避免并行测试互相干扰）
-    #[cfg(test)]
+    /// 请求入口抽取的方案：热更新配置不影响进行中的流或桥接续流。
     pub(crate) fn with_outbound_cache_plan(
         mut self,
         plan: Option<crate::cache::outbound::OutboundCachePlan>,

@@ -221,6 +221,60 @@ pub fn parse_search_results(mcp_response: &McpResponse) -> Option<WebSearchResul
     serde_json::from_str(&content.text).ok()
 }
 
+fn search_result_content(search_results: &Option<WebSearchResults>) -> Vec<serde_json::Value> {
+    if let Some(results) = search_results {
+        results
+            .results
+            .iter()
+            .map(|r| {
+                json!({
+                    "type": "web_search_result",
+                    "title": r.title,
+                    "url": r.url,
+                    "encrypted_content": r.snippet.clone().unwrap_or_default(),
+                    "page_age": null
+                })
+            })
+            .collect::<Vec<_>>()
+    } else {
+        vec![]
+    }
+}
+
+fn search_usage(model: &str, input: i32, output: i32) -> serde_json::Value {
+    // MCP 直查没有模型前缀缓存；只报普通输入，不凭空模拟命中。
+    json!({
+        "input_tokens": crate::anthropic::stream::scale_for_client(input, model),
+        "output_tokens": output,
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 0,
+    })
+}
+
+fn search_output_tokens(summary: &str) -> i32 {
+    i32::try_from(summary.len().div_ceil(4)).unwrap_or(i32::MAX)
+}
+
+fn nonstream_search_message(
+    model: &str,
+    query: &str,
+    tool_use_id: &str,
+    results: &Option<WebSearchResults>,
+    input_tokens: i32,
+) -> serde_json::Value {
+    let summary = generate_search_summary(query, results);
+    let usage = search_usage(model, input_tokens, search_output_tokens(&summary));
+    json!({
+        "id": format!("msg_{}", Uuid::new_v4().simple()), "type": "message", "role": "assistant",
+        "model": model, "stop_reason": "end_turn", "stop_sequence": null, "usage": usage,
+        "content": [
+            {"type": "server_tool_use", "id": tool_use_id, "name": "web_search", "input": {"query": query}},
+            {"type": "web_search_tool_result", "tool_use_id": tool_use_id, "content": search_result_content(results)},
+            {"type": "text", "text": summary},
+        ],
+    })
+}
+
 /// 生成 WebSearch SSE 响应流
 pub fn create_websearch_sse_stream(
     model: String,
@@ -263,13 +317,7 @@ fn generate_websearch_events(
                 "content": [],
                 "stop_reason": null,
                 "stop_sequence": null,
-                "usage": {
-                    // 客户端展示缩放（与 /v1/messages 主路径一致）
-                    "input_tokens": crate::anthropic::stream::scale_for_client(input_tokens, model),
-                    "output_tokens": 0,
-                    "cache_creation_input_tokens": 0,
-                    "cache_read_input_tokens": 0
-                }
+                "usage": search_usage(model, input_tokens, 0)
             }
         }),
     ));
@@ -313,23 +361,6 @@ fn generate_websearch_events(
     ));
 
     // 5. content_block_start (web_search_tool_result)
-    let search_content = if let Some(ref results) = search_results {
-        results
-            .results
-            .iter()
-            .map(|r| {
-                json!({
-                    "type": "web_search_result",
-                    "title": r.title,
-                    "url": r.url,
-                    "encrypted_content": r.snippet.clone().unwrap_or_default(),
-                    "page_age": null
-                })
-            })
-            .collect::<Vec<_>>()
-    } else {
-        vec![]
-    };
 
     events.push(SseEvent::new(
         "content_block_start",
@@ -339,7 +370,7 @@ fn generate_websearch_events(
             "content_block": {
                 "type": "web_search_tool_result",
                 "tool_use_id": tool_use_id,
-                "content": search_content
+                "content": search_result_content(&search_results)
             }
         }),
     ));
@@ -396,7 +427,7 @@ fn generate_websearch_events(
     ));
 
     // 10. message_delta
-    let output_tokens = (summary.len() as i32 + 3) / 4; // 简单估算
+    let output_tokens = search_output_tokens(&summary);
     events.push(SseEvent::new(
         "message_delta",
         json!({
@@ -483,6 +514,18 @@ pub async fn handle_websearch_request(
             None
         }
     };
+
+    // 非流式适配器只接收 JSON；无条件返回 SSE 会使两种 OpenAI 协议都报 502。
+    if !payload.stream {
+        return Json(nonstream_search_message(
+            &payload.model,
+            &query,
+            &tool_use_id,
+            &search_results,
+            input_tokens,
+        ))
+        .into_response();
+    }
 
     // 4. 生成 SSE 响应
     let model = payload.model.clone();
@@ -728,6 +771,30 @@ mod tests {
         let results = results.unwrap();
         assert_eq!(results.results.len(), 1);
         assert_eq!(results.results[0].title, "Test");
+    }
+
+    #[test]
+    fn search_json_matches_split_sse_usage() {
+        let model = "claude-sonnet-4-6";
+        let message = nonstream_search_message(model, "query", "srvtoolu_1", &None, 2000);
+        let frames = generate_websearch_events(model, "query", "srvtoolu_1", None, 2000);
+        let start = &frames.first().unwrap().data["message"]["usage"];
+        let end = &frames
+            .iter()
+            .find(|f| f.event == "message_delta")
+            .unwrap()
+            .data["usage"];
+        assert_eq!(message["usage"]["input_tokens"], start["input_tokens"]);
+        assert_eq!(message["usage"]["output_tokens"], end["output_tokens"]);
+        assert_eq!(message["usage"]["cache_read_input_tokens"], 0);
+        assert_eq!(message["content"][0]["input"]["query"], "query");
+        assert_eq!(message["content"][1]["content"], json!([]));
+        assert!(
+            message["content"][2]["text"]
+                .as_str()
+                .unwrap()
+                .contains("No results")
+        );
     }
 
     #[test]

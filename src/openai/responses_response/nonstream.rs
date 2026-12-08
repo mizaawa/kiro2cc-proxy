@@ -28,6 +28,7 @@
 
 use std::collections::HashSet;
 
+use crate::openai::usage::Usage;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -67,27 +68,6 @@ pub(crate) fn is_truncated(stop_reason: Option<&str>) -> bool {
         stop_reason,
         Some("max_tokens") | Some("model_context_window_exceeded")
     )
-}
-
-/// 把 Anthropic 的 usage 换算为 Responses usage（字段名与 Chat Completions 不同）
-///
-/// 输入总量口径与 `cached_tokens` 取值的理由见 `chat_response::convert_usage` 的说明。
-pub(crate) fn convert_usage(usage: Option<&Value>) -> Value {
-    let read = |key: &str| {
-        usage
-            .and_then(|u| u.get(key))
-            .and_then(Value::as_i64)
-            .unwrap_or(0)
-    };
-    let cached = read("cache_read_input_tokens");
-    let input = read("input_tokens") + cached + read("cache_creation_input_tokens");
-    let output = read("output_tokens");
-    json!({
-        "input_tokens": input,
-        "output_tokens": output,
-        "total_tokens": input + output,
-        "input_tokens_details": {"cached_tokens": cached},
-    })
 }
 
 /// 从 Anthropic content 块数组中分拣出的内容
@@ -306,7 +286,7 @@ fn convert_non_stream_inner(
         "status": "completed",
         "model": client_model,
         "output": output,
-        "usage": convert_usage(anthropic.get("usage")),
+        "usage": Usage::from_message(anthropic).responses(),
     });
 
     if is_truncated(stop_reason) {

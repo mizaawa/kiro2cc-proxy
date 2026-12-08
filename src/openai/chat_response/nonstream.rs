@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Harllan He. Licensed under MIT.
 //! 非流式部分：Anthropic Messages 响应 → `chat.completion` 对象
 
+use crate::openai::usage::Usage;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -115,33 +116,6 @@ fn tool_use_to_call(block: &Value, index: usize) -> Option<Value> {
     }))
 }
 
-/// 把 Anthropic 的 usage 换算为 OpenAI usage
-///
-/// Anthropic 的 `input_tokens` **不含**缓存部分——`crate::cache::select_final_usage` 的每个分支
-/// 都会从总量里减掉 `cache_read` 与 `cache_creation`。而 OpenAI 的 `prompt_tokens` 是输入总量，
-/// 缓存命中另由 `prompt_tokens_details.cached_tokens` 单列。直接对齐会让 `prompt_tokens` 系统性
-/// 偏低（默认比例模拟下约少一半），客户端的成本统计与上下文水位随之失真，所以这里把三部分加回来。
-///
-/// `cached_tokens` 只取 `cache_read_input_tokens`：OpenAI 的语义是"命中缓存的输入"，
-/// cache creation 是写入新缓存，不算命中。
-pub(crate) fn convert_usage(usage: Option<&Value>) -> Value {
-    let read = |key: &str| {
-        usage
-            .and_then(|u| u.get(key))
-            .and_then(Value::as_i64)
-            .unwrap_or(0)
-    };
-    let cached = read("cache_read_input_tokens");
-    let prompt = read("input_tokens") + cached + read("cache_creation_input_tokens");
-    let completion = read("output_tokens");
-    json!({
-        "prompt_tokens": prompt,
-        "completion_tokens": completion,
-        "total_tokens": prompt + completion,
-        "prompt_tokens_details": {"cached_tokens": cached},
-    })
-}
-
 /// 把 Anthropic 非流式响应转换为 `chat.completion` 对象
 pub(crate) fn convert_non_stream(anthropic: &Value, client_model: &str) -> Value {
     let extracted = extract_content(anthropic.get("content"));
@@ -176,6 +150,6 @@ pub(crate) fn convert_non_stream(anthropic: &Value, client_model: &str) -> Value
             "message": Value::Object(message),
             "finish_reason": finish_reason,
         }],
-        "usage": convert_usage(anthropic.get("usage")),
+        "usage": Usage::from_message(anthropic).chat(),
     })
 }

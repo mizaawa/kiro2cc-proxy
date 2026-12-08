@@ -3,13 +3,12 @@
 //! 流式部分：Anthropic SSE → OpenAI Responses SSE 转换状态机（item 生命周期、输出块聚合）。
 use std::collections::{HashMap, HashSet};
 
+use crate::openai::usage::Usage;
 use serde_json::{Value, json};
 
 use crate::openai::responses_request::NamespaceMap;
 
-use super::nonstream::{
-    compaction_item, convert_usage, custom_input_from_json_text, is_truncated, new_id,
-};
+use super::nonstream::{compaction_item, custom_input_from_json_text, is_truncated, new_id};
 
 use super::super::chat_response::{
     INPUT_JSON_DELTA, SIGNATURE_DELTA, TEXT_DELTA, THINKING_DELTA, unix_now,
@@ -68,7 +67,7 @@ pub(crate) struct ResponsesStreamConverter {
     created_sent: bool,
     finished: bool,
     truncated: bool,
-    usage: Option<Value>,
+    usage: Usage,
     next_output_index: i64,
     /// Anthropic block index → 打开中的 output item
     open: HashMap<i64, OpenItem>,
@@ -95,7 +94,7 @@ impl ResponsesStreamConverter {
             created_sent: false,
             finished: false,
             truncated: false,
-            usage: None,
+            usage: Usage::default(),
             next_output_index: 0,
             open: HashMap::new(),
             completed_items: Vec::new(),
@@ -128,7 +127,10 @@ impl ResponsesStreamConverter {
         let is_compaction = self.is_compaction;
         let pass = |f: Vec<String>| if is_compaction { Vec::new() } else { f };
         match name {
-            "message_start" => self.ensure_created(),
+            "message_start" => {
+                self.usage.update(data.pointer("/message/usage"));
+                self.ensure_created()
+            }
             "content_block_start" => pass(self.on_block_start(data)),
             "content_block_delta" => pass(self.on_block_delta(data)),
             "content_block_stop" => pass(self.close_item(block_index(data))),
@@ -140,9 +142,7 @@ impl ResponsesStreamConverter {
                 {
                     self.truncated = is_truncated(Some(reason));
                 }
-                if let Some(usage) = data.get("usage") {
-                    self.usage = Some(convert_usage(Some(usage)));
-                }
+                self.usage.update(data.get("usage"));
                 Vec::new()
             }
             "message_stop" => self.finish(),
@@ -791,7 +791,11 @@ impl ResponsesStreamConverter {
             "status": status,
             "model": self.model,
             "output": self.completed_items,
-            "usage": self.usage.clone().unwrap_or(Value::Null),
+            "usage": if status != "in_progress" && self.usage.observed() {
+                self.usage.responses()
+            } else {
+                Value::Null
+            },
         });
         if status == "incomplete" {
             response["incomplete_details"] = json!({"reason": "max_output_tokens"});
