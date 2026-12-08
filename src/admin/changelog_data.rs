@@ -69,6 +69,20 @@ const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub fn build_release_notes() -> Vec<ReleaseNote> {
     let mut notes = vec![
         ReleaseNote {
+            version: "3.6.10".to_string(),
+            is_latest: false,
+            groups: vec![fix_group(vec![
+                Bilingual::new(
+                    "修复 OpenAI Chat Completions 和 Responses 末帧缺少输入字段时缓存命中与输入总量变为零的问题；非流式、流式与压缩响应统一换算，只将缓存读取计为命中",
+                    "Preserve input and cached tokens when the final stream event omits them. Chat Completions, Responses and compaction use the same accounting; only cache reads count as hits.",
+                ),
+                Bilingual::new(
+                    "出站缓存规则在请求开始时确定，热切换不再影响进行中的请求；单工具 WebSearch 非流式请求返回带用量的 JSON，不再因误收 SSE 而报错",
+                    "Snapshot the outbound cache rule at request start so changing it does not affect in-flight requests. Non-streaming single-tool WebSearch now returns JSON with usage instead of an unexpected event stream.",
+                ),
+            ])],
+        },
+        ReleaseNote {
             version: "3.6.9".to_string(),
             is_latest: false,
             groups: vec![feat_group(vec![
