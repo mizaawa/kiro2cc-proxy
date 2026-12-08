@@ -7,15 +7,16 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::cache::PromptCacheUsage;
-use crate::kiro::model::events::Event;
+use crate::kiro::model::events::{Event, MeteredCache};
 use crate::model::usage::{RequestGuard, UsageTracker};
 
-use super::calib::{cap_input_tokens, scale_for_client};
+use super::calib::cap_input_tokens;
 use super::state::{SseEvent, SseStateManager};
 use super::thinking::{
     find_char_boundary, find_real_thinking_end_tag, find_real_thinking_end_tag_at_buffer_end,
     find_real_thinking_start_tag,
 };
+use crate::anthropic::usage::{outbound_usage, usage_json};
 
 mod metrics;
 mod native;
@@ -78,10 +79,8 @@ pub struct StreamContext {
     pub metering_usage: Option<f64>,
     /// 已成功接入桥接续流，累计输出不能与末轮积分用于反推。
     has_continuation: bool,
-    /// 从 meteringEvent 获取的 cache read tokens（Kiro 透传时有值）
-    metering_cache_read_tokens: Option<i32>,
-    /// 从 meteringEvent 获取的 cache creation tokens（Kiro 透传时有值）
-    metering_cache_creation_tokens: Option<i32>,
+    /// 当前上游轮次分帧上报的缓存计数。
+    metered_cache: MeteredCache,
     /// 从 contextUsageEvent 获取的上下文使用百分比（0-100）
     context_usage_percentage: Option<f64>,
     /// 缓存前缀估算 token 数：system + tools + history[0..n-1] 的本地字符估算。
@@ -162,8 +161,7 @@ impl StreamContext {
             prompt_cache_usage: PromptCacheUsage::uncached(input_tokens),
             metering_usage: None,
             has_continuation: false,
-            metering_cache_read_tokens: None,
-            metering_cache_creation_tokens: None,
+            metered_cache: Default::default(),
             context_usage_percentage: None,
             prefix_estimated_tokens: None,
             cache_accounting: None,
@@ -298,6 +296,7 @@ impl StreamContext {
     pub(crate) fn mark_continuation(&mut self) {
         self.flush_current_round_credits();
         self.has_continuation = true;
+        self.metered_cache = Default::default();
     }
 
     /// 注入断点缓存记账（None 时维持前缀估算路径）
@@ -356,7 +355,7 @@ impl StreamContext {
         self
     }
 
-    /// 派生对客户端上报的 (non_cached_input, cache_creation, cache_read)。
+    /// 派生改写前的完整用量（含 5m/1h），落库与出站分开处理。
     ///
     /// message_start 与末尾 message_delta 必须共用此逻辑：早前两者分别取
     /// `prompt_cache_usage` 随机模拟值与前缀估算，导致 message_start 报出
@@ -377,20 +376,17 @@ impl StreamContext {
         input_tokens: i32,
         credits_used: Option<f64>,
         billed_output_tokens: i32,
-    ) -> (i32, i32, i32) {
-        if let (Some(read), Some(creation)) = (
-            self.metering_cache_read_tokens,
-            self.metering_cache_creation_tokens,
-        ) {
-            let non_cached = input_tokens.saturating_sub(read).saturating_sub(creation);
-            (non_cached, creation, read)
-        } else if let Some(acc) = &self.cache_accounting {
-            let u = acc.usage_for(input_tokens);
-            (
-                u.input_tokens,
-                u.cache_creation_input_tokens,
-                u.cache_read_input_tokens,
+    ) -> PromptCacheUsage {
+        if let Some(pair) = self.metered_cache.pair() {
+            crate::cache::select_final_usage(
+                input_tokens,
+                Some(pair),
+                None,
+                None,
+                self.prompt_cache_usage,
             )
+        } else if let Some(acc) = &self.cache_accounting {
+            acc.usage_for(input_tokens)
         } else if let Some(prefix) = self.prefix_estimated_tokens {
             let credits = if self.has_continuation {
                 None
@@ -412,14 +408,13 @@ impl StreamContext {
             if read == 0 && self.thinking_enabled && credits.is_some() {
                 read = refine(None);
             }
-            (input_tokens.saturating_sub(read), 0, read)
+            PromptCacheUsage {
+                input_tokens: input_tokens - read,
+                cache_read_input_tokens: read,
+                ..Default::default()
+            }
         } else {
-            let sim = self.prompt_cache_usage.scale_to(input_tokens);
-            (
-                sim.input_tokens,
-                sim.cache_creation_input_tokens,
-                sim.cache_read_input_tokens,
-            )
+            self.prompt_cache_usage.scale_to(input_tokens)
         }
     }
 
@@ -427,20 +422,12 @@ impl StreamContext {
     pub fn create_message_start_event(&self) -> serde_json::Value {
         // 与末尾 message_delta 共用派生逻辑，避免 cache_* 口径不一致
         let input = cap_input_tokens(self.input_tokens, self.input_tokens, &self.model);
-        let (non_cached, cache_creation, cache_read) =
-            self.derive_report_cache_usage(input, None, 0);
-        // 出站缓存模拟：与 message_delta 共用同一方案，只改写对客户端的口径
-        let (non_cached, cache_creation, cache_read) = match self.outbound_cache_plan {
-            Some(plan) => {
-                let u = plan.apply(input, cache_read, cache_creation, 0.0);
-                (
-                    u.input_tokens,
-                    u.cache_creation_input_tokens,
-                    u.cache_read_input_tokens,
-                )
-            }
-            None => (non_cached, cache_creation, cache_read),
-        };
+        let usage = outbound_usage(
+            self.outbound_cache_plan,
+            input,
+            self.derive_report_cache_usage(input, None, 0),
+            "message_start",
+        );
         json!({
             "type": "message_start",
             "message": {
@@ -451,12 +438,7 @@ impl StreamContext {
                 "model": self.model,
                 "stop_reason": null,
                 "stop_sequence": null,
-                "usage": {
-                    "input_tokens": scale_for_client(non_cached, &self.model),
-                    "output_tokens": 1,
-                    "cache_creation_input_tokens": scale_for_client(cache_creation, &self.model),
-                    "cache_read_input_tokens": scale_for_client(cache_read, &self.model)
-                }
+                "usage": usage_json(usage, &self.model, 1)
             }
         })
     }
@@ -532,8 +514,7 @@ impl StreamContext {
                 // 整轮展示口径 = 已结算前序轮次总和 + 本轮最新值
                 self.round_metering_usage = Some(metering.usage);
                 self.metering_usage = Some(self.settled_metering_total + metering.usage);
-                self.metering_cache_read_tokens = metering.cache_read_input_tokens;
-                self.metering_cache_creation_tokens = metering.cache_creation_input_tokens;
+                self.metered_cache.update(metering);
                 if let Some(prev_val) = prev_round {
                     tracing::warn!(
                         "[metering] 同一请求收到第2次 meteringEvent: new={} {} prev={} model={}",
@@ -1146,15 +1127,14 @@ impl StreamContext {
         };
 
         // message_delta 与 message_start 共用静态口径；UsageTracker 落库采用 creditsUsed 校准值
-        let (report_input, cache_creation, cache_read) =
-            self.derive_report_cache_usage(final_input_tokens, None, billed_output_tokens);
-        let (_, _, tracked_read) = self.derive_report_cache_usage(
+        let raw = self.derive_report_cache_usage(final_input_tokens, None, billed_output_tokens);
+        let tracked = self.derive_report_cache_usage(
             final_input_tokens,
             self.metering_usage,
             billed_output_tokens,
         );
-        let (report_cache_creation, report_cache_read) = (Some(cache_creation), Some(cache_read));
-        let tracked_cache_read = Some(tracked_read);
+        let tracked_cache_read = Some(tracked.cache_read_input_tokens);
+        let report_cache_creation = Some(tracked.cache_creation_input_tokens);
 
         // cache-miss 诊断：credits 反推实际生效（metering 真值未透传、无断点账本、
         // 非桥接续流）且命中率低于阈值时输出，量化本次结算并登记会话注册表
@@ -1167,8 +1147,7 @@ impl StreamContext {
             self.metering_usage,
             // 与 derive_report_cache_usage 同口径：read+creation 双 Some 才算完整
             // metering 真值（任一缺失则反推实际生效，诊断不应被关闭）
-            (self.metering_cache_read_tokens.is_none()
-                || self.metering_cache_creation_tokens.is_none())
+            self.metered_cache.pair().is_none()
                 && self.cache_accounting.is_none()
                 && self.prefix_estimated_tokens.is_some()
                 && !self.has_continuation,
@@ -1248,71 +1227,16 @@ impl StreamContext {
         if let Some(acc) = &self.cache_accounting {
             acc.commit();
         }
-        let (report_creation_5m, report_creation_1h) = match &self.cache_accounting {
-            Some(acc)
-                if self.metering_cache_read_tokens.is_none()
-                    || self.metering_cache_creation_tokens.is_none() =>
-            {
-                let u = acc.usage_for(final_input_tokens);
-                (
-                    Some(u.cache_creation_5m_input_tokens),
-                    Some(u.cache_creation_1h_input_tokens),
-                )
-            }
-            _ => (report_cache_creation, Some(0)),
-        };
-
-        // 出站缓存模拟：落库已用原始值完成，这里只改写对客户端上报的拆分
-        let (
-            report_input,
-            report_cache_creation,
-            report_cache_read,
-            report_creation_5m,
-            report_creation_1h,
-        ) = match self.outbound_cache_plan {
-            Some(plan) => {
-                let ratio_1h = match (report_cache_creation, report_creation_1h) {
-                    (Some(c), Some(h)) if c > 0 => h as f64 / c as f64,
-                    _ => 0.0,
-                };
-                let u = plan.apply(final_input_tokens, cache_read, cache_creation, ratio_1h);
-                tracing::info!(
-                    "[outbound-cache] rule={} inflation={}% read={}% write={}% 原始(read={} creation={}) → 出站(read={} creation={} input={})",
-                    plan.rule_index + 1,
-                    plan.inflation_percent,
-                    plan.read_percent,
-                    plan.write_percent,
-                    cache_read,
-                    cache_creation,
-                    u.cache_read_input_tokens,
-                    u.cache_creation_input_tokens,
-                    u.input_tokens
-                );
-                (
-                    u.input_tokens,
-                    Some(u.cache_creation_input_tokens),
-                    Some(u.cache_read_input_tokens),
-                    Some(u.cache_creation_5m_input_tokens),
-                    Some(u.cache_creation_1h_input_tokens),
-                )
-            }
-            None => (
-                report_input,
-                report_cache_creation,
-                report_cache_read,
-                report_creation_5m,
-                report_creation_1h,
-            ),
-        };
-
+        let usage = outbound_usage(
+            self.outbound_cache_plan,
+            final_input_tokens,
+            raw,
+            "message_delta",
+        );
         events.extend(self.state_manager.generate_final_events(
-            report_input,
+            usage,
             reported_output_tokens,
-            report_cache_creation,
-            report_cache_read,
             self.context_usage_percentage,
-            report_creation_5m,
-            report_creation_1h,
             self.metering_usage,
             &self.model,
         ));

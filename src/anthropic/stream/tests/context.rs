@@ -333,7 +333,9 @@ mod tests {
                 );
 
             // message_start 阶段尚未收到 meteringEvent，保持静态前缀估算 53_650
-            let (_, _, start_cache_read) = ctx.derive_report_cache_usage(53_776, None, 0);
+            let start_cache_read = ctx
+                .derive_report_cache_usage(53_776, None, 0)
+                .cache_read_input_tokens;
             assert_eq!(start_cache_read, 53_650);
             let _ = ctx.generate_initial_events();
 
@@ -437,17 +439,18 @@ mod tests {
             let mut ctx = StreamContext::new_with_thinking("claude-haiku-5-5", 53_776, false)
                 .with_prefix_estimated_tokens(53_650)
                 .with_cache_accounting(Some(accounting.clone()));
+            let start = ctx.create_message_start_event();
+            assert_eq!(
+                start["message"]["usage"]["cache_creation"]["ephemeral_1h_input_tokens"],
+                expected.cache_creation_1h_input_tokens
+            );
             for continued in [false, true] {
                 if continued {
                     ctx.mark_continuation();
                 }
                 assert_eq!(
                     ctx.derive_report_cache_usage(53_776, Some(9.99), 0),
-                    (
-                        expected.input_tokens,
-                        expected.cache_creation_input_tokens,
-                        expected.cache_read_input_tokens
-                    )
+                    expected
                 );
             }
             ctx.process_kiro_event(&Event::Metering(MeteringEvent {
@@ -459,10 +462,62 @@ mod tests {
             }));
             assert_eq!(
                 ctx.derive_report_cache_usage(53_776, Some(9.99), 0),
-                (52_976, 200, 600)
+                crate::cache::PromptCacheUsage {
+                    input_tokens: 52_976,
+                    cache_read_input_tokens: 600,
+                    cache_creation_input_tokens: 200,
+                    cache_creation_5m_input_tokens: 200,
+                    ..Default::default()
+                }
             );
             accounting.commit();
         }
+    }
+
+    #[test]
+    fn split_metering_snapshots_preserve_writes_and_reset_on_continuation() {
+        use crate::kiro::model::events::{Event, MeteringEvent};
+        let meter = |read, creation| {
+            Event::Metering(MeteringEvent {
+                usage: 0.1,
+                unit: "credit".into(),
+                unit_plural: "credits".into(),
+                cache_read_input_tokens: read,
+                cache_creation_input_tokens: creation,
+            })
+        };
+        let mut ctx = StreamContext::new_with_thinking("claude-opus-5-5", 1000, false)
+            .with_prefix_estimated_tokens(50);
+        ctx.process_kiro_event(&meter(Some(600), None));
+        assert_eq!(
+            ctx.derive_report_cache_usage(1000, None, 0)
+                .cache_read_input_tokens,
+            50
+        );
+        ctx.process_kiro_event(&meter(None, Some(200)));
+        ctx.process_kiro_event(&meter(None, None));
+        let u = ctx.derive_report_cache_usage(1000, None, 0);
+        assert_eq!(
+            (
+                u.input_tokens,
+                u.cache_read_input_tokens,
+                u.cache_creation_input_tokens
+            ),
+            (200, 600, 200)
+        );
+        ctx.process_kiro_event(&meter(None, Some(0)));
+        assert_eq!(
+            ctx.derive_report_cache_usage(1000, None, 0)
+                .cache_creation_input_tokens,
+            0
+        );
+        ctx.mark_continuation();
+        ctx.process_kiro_event(&meter(None, Some(300)));
+        assert_eq!(
+            ctx.derive_report_cache_usage(1000, None, 0)
+                .cache_read_input_tokens,
+            50
+        );
     }
 
     #[test]
@@ -476,14 +531,18 @@ mod tests {
             .with_prefix_estimated_tokens(prefix);
         assert_eq!(
             thinking.derive_report_cache_usage(input, Some(credits), output),
-            (input - prefix, 0, prefix)
+            crate::cache::PromptCacheUsage {
+                input_tokens: input - prefix,
+                cache_read_input_tokens: prefix,
+                ..Default::default()
+            }
         );
 
         let plain = StreamContext::new_with_thinking(model, input, false)
             .with_prefix_estimated_tokens(prefix);
         assert_eq!(
             plain.derive_report_cache_usage(input, Some(credits), output),
-            (input, 0, 0)
+            crate::cache::PromptCacheUsage::uncached(input)
         );
     }
 

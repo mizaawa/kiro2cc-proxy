@@ -511,7 +511,7 @@ pub async fn get_outbound_cache() -> impl IntoResponse {
 }
 
 /// PUT /api/admin/config/outbound-cache
-/// 整体替换出站缓存模拟配置（先校验，再热更新并持久化到 config.json；仅影响之后的新请求）
+/// 整体替换出站缓存模拟配置（校验、持久化成功后热更新；仅影响之后的新请求）
 pub async fn set_outbound_cache(
     State(state): State<AdminState>,
     payload: Result<
@@ -536,18 +536,19 @@ pub async fn set_outbound_cache(
 
     // 热更新在锁内执行，保证内存与磁盘写入顺序一致（见 set_suggestion_mode 注释）
     let _guard = state.persist_lock.lock();
-    crate::cache::outbound::set_outbound_cache_config(payload.clone());
     if let Some(ref config_path) = state.config_path
         && let Err(e) = persist_outbound_cache(config_path, &payload)
     {
         tracing::error!("持久化出站缓存模拟配置失败: {}", e);
-        let error = super::types::AdminErrorResponse::internal_error("持久化失败，但运行时已生效");
+        let error =
+            super::types::AdminErrorResponse::internal_error("配置保存失败，运行时仍使用原配置");
         return (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!(error)),
         )
             .into_response();
     }
+    crate::cache::outbound::set_outbound_cache_config(payload.clone());
     tracing::info!(
         enabled = payload.enabled,
         inflation_percent = payload.inflation_percent,

@@ -3,7 +3,9 @@ use std::collections::HashMap;
 
 use serde_json::json;
 
-use super::calib::{NEAR_EMPTY_OUTPUT_THRESHOLD, scale_for_client};
+use super::calib::NEAR_EMPTY_OUTPUT_THRESHOLD;
+use crate::anthropic::usage::usage_json;
+use crate::cache::PromptCacheUsage;
 
 /// SSE 事件
 #[derive(Debug, Clone)]
@@ -243,16 +245,11 @@ impl SseStateManager {
     }
 
     /// 生成最终事件序列
-    #[allow(clippy::too_many_arguments)]
     pub fn generate_final_events(
         &mut self,
-        input_tokens: i32,
+        cache: PromptCacheUsage,
         output_tokens: i32,
-        cache_creation_input_tokens: Option<i32>,
-        cache_read_input_tokens: Option<i32>,
         context_usage_percentage: Option<f64>,
-        cache_creation_5m_input_tokens: Option<i32>,
-        cache_creation_1h_input_tokens: Option<i32>,
         credits_used: Option<f64>,
         model: &str,
     ) -> Vec<SseEvent> {
@@ -348,55 +345,15 @@ impl SseStateManager {
                 }
             }
 
-            let mut usage = serde_json::Map::new();
-            // 客户端展示缩放（output_tokens 不缩放，避免影响 max_tokens 计算）
-            usage.insert(
-                "input_tokens".into(),
-                json!(scale_for_client(input_tokens, model)),
-            );
-            usage.insert("output_tokens".into(), json!(output_tokens));
-            if let Some(v) = cache_creation_input_tokens {
-                usage.insert(
-                    "cache_creation_input_tokens".into(),
-                    json!(scale_for_client(v, model)),
-                );
-            }
-            if let Some(v) = cache_read_input_tokens {
-                usage.insert(
-                    "cache_read_input_tokens".into(),
-                    json!(scale_for_client(v, model)),
-                );
-            }
-            // 与非流式响应对齐：输出 ephemeral 5m/1h 嵌套字段
-            if cache_creation_input_tokens.is_some()
-                || cache_creation_5m_input_tokens.is_some()
-                || cache_creation_1h_input_tokens.is_some()
-            {
-                let mut cc = serde_json::Map::new();
-                cc.insert(
-                    "ephemeral_5m_input_tokens".into(),
-                    json!(scale_for_client(
-                        cache_creation_5m_input_tokens.unwrap_or(0),
-                        model
-                    )),
-                );
-                cc.insert(
-                    "ephemeral_1h_input_tokens".into(),
-                    json!(scale_for_client(
-                        cache_creation_1h_input_tokens.unwrap_or(0),
-                        model
-                    )),
-                );
-                usage.insert("cache_creation".into(), serde_json::Value::Object(cc));
-            }
+            let mut usage = usage_json(cache, model, output_tokens);
             if let Some(p) = context_usage_percentage {
-                usage.insert("contextUsagePercentage".into(), json!(p));
+                usage["contextUsagePercentage"] = json!(p);
             }
             // 本次响应的真实 credits 消耗（上游 meteringEvent，桥接多轮时为各轮之和）。
             // 非 Anthropic 标准字段，标准客户端忽略；Admin 对话页据此展示单条回复的 credits。
             // 上游未返回 meteringEvent 时不输出该字段
             if let Some(c) = credits_used.filter(|c| c.is_finite()) {
-                usage.insert("credits".into(), json!(c));
+                usage["credits"] = json!(c);
             }
             events.push(SseEvent::new(
                 "message_delta",

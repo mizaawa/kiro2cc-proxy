@@ -3,7 +3,7 @@
 
 use crate::anthropic::types::ErrorResponse;
 
-use crate::kiro::model::events::{Event, ReasoningContentEvent};
+use crate::kiro::model::events::{Event, MeteredCache, ReasoningContentEvent};
 use crate::kiro::model::requests::conversation::ConversationState;
 use crate::kiro::parser::decoder::EventStreamDecoder;
 use crate::token;
@@ -228,81 +228,19 @@ pub(crate) fn non_stream_bridge_step(
     (false, None)
 }
 
-/// 按出站缓存模拟方案改写对客户端上报的 usage 拆分
-///
-/// 返回 (input, cache_creation, cache_read, creation_5m, creation_1h)；`plan` 为 None 时原样返回。
-pub(crate) fn apply_outbound_cache_plan(
-    plan: Option<crate::cache::outbound::OutboundCachePlan>,
-    final_input_tokens: i32,
-    usage: crate::cache::PromptCacheUsage,
-) -> (i32, i32, i32, i32, i32) {
-    let Some(plan) = plan else {
-        return (
-            usage.input_tokens,
-            usage.cache_creation_input_tokens,
-            usage.cache_read_input_tokens,
-            usage.cache_creation_5m_input_tokens,
-            usage.cache_creation_1h_input_tokens,
-        );
-    };
-    let ratio_1h = if usage.cache_creation_input_tokens > 0 {
-        usage.cache_creation_1h_input_tokens as f64 / usage.cache_creation_input_tokens as f64
-    } else {
-        0.0
-    };
-    let u = plan.apply(
-        final_input_tokens,
-        usage.cache_read_input_tokens,
-        usage.cache_creation_input_tokens,
-        ratio_1h,
-    );
-    tracing::info!(
-        "[outbound-cache] rule={} inflation={}% read={}% write={}% 原始(read={} creation={}) → 出站(read={} creation={} input={})",
-        plan.rule_index + 1,
-        plan.inflation_percent,
-        plan.read_percent,
-        plan.write_percent,
-        usage.cache_read_input_tokens,
-        usage.cache_creation_input_tokens,
-        u.cache_read_input_tokens,
-        u.cache_creation_input_tokens,
-        u.input_tokens
-    );
-    (
-        u.input_tokens,
-        u.cache_creation_input_tokens,
-        u.cache_read_input_tokens,
-        u.cache_creation_5m_input_tokens,
-        u.cache_creation_1h_input_tokens,
-    )
-}
-
-/// 将出站拆分编码为 Anthropic JSON；OpenAI 两种协议直接换算此结果。
+/// JSON and streaming responses share the same outbound split, display scaling and TTL fields.
 pub(crate) fn client_usage_json(
-    outbound_plan: Option<crate::cache::outbound::OutboundCachePlan>,
+    plan: Option<crate::cache::outbound::OutboundCachePlan>,
     total: i32,
-    usage: crate::cache::PromptCacheUsage,
+    raw: crate::cache::PromptCacheUsage,
     model: &str,
-    output_tokens: i32,
+    output: i32,
 ) -> serde_json::Value {
-    let (
-        report_input,
-        report_cache_creation,
-        report_cache_read,
-        report_creation_5m,
-        report_creation_1h,
-    ) = apply_outbound_cache_plan(outbound_plan, total, usage);
-
-    json!({
-        "input_tokens": super::super::stream::scale_for_client(report_input, model),
-        "output_tokens": output_tokens,
-        "cache_creation_input_tokens": super::super::stream::scale_for_client(report_cache_creation, model),
-        "cache_read_input_tokens": super::super::stream::scale_for_client(report_cache_read, model),
-        "cache_creation": {
-            "ephemeral_5m_input_tokens": super::super::stream::scale_for_client(report_creation_5m, model),
-            "ephemeral_1h_input_tokens": super::super::stream::scale_for_client(report_creation_1h, model)
-        }
-    })
+    super::super::usage::usage_json(
+        super::super::usage::outbound_usage(plan, total, raw, "json"),
+        model,
+        output,
+    )
 }
 
 /// 处理非流式请求
@@ -421,8 +359,7 @@ pub(crate) async fn handle_non_stream_request(
     let mut stop_reason = "end_turn".to_string();
     // 从 contextUsageEvent 计算的实际输入 tokens（已弃用，保留诊断字段恒为 None）
     let context_input_tokens: Option<i32> = None;
-    let mut metering_cache_read_tokens: Option<i32> = None;
-    let mut metering_cache_creation_tokens: Option<i32> = None;
+    let mut metered_cache = MeteredCache::default();
     let mut round_metering_usage: Option<f64> = None;
     let mut metering_usage: Option<f64> = None;
     // 每轮续请求可能故障转移到不同账号，直接沿用 provider 选号瞬间捕获的 (credential_id, identity_version)，
@@ -550,9 +487,7 @@ pub(crate) async fn handle_non_stream_request(
                                 );
                             }
                             Event::Metering(metering) => {
-                                metering_cache_read_tokens = metering.cache_read_input_tokens;
-                                metering_cache_creation_tokens =
-                                    metering.cache_creation_input_tokens;
+                                metered_cache.update(&metering);
                                 round_metering_usage = Some(metering.usage);
                             }
                             Event::Exception { exception_type, .. }
@@ -658,6 +593,7 @@ pub(crate) async fn handle_non_stream_request(
                 };
                 // 演进基底更新为本轮续请求所用状态（下一轮基于它演进）
                 has_continuation = true;
+                metered_cache = Default::default();
                 evolution_base = Some(kiro_request.conversation_state);
             }
             Err(e) => {
@@ -766,10 +702,7 @@ pub(crate) async fn handle_non_stream_request(
 
     // 四层降级链：metering 真值 → prefix 估算 → 指纹追踪 → 比例模拟
     let sim_usage = prompt_cache_usage.scale_to(final_input_tokens);
-    let metering_pair = match (metering_cache_read_tokens, metering_cache_creation_tokens) {
-        (Some(read), Some(creation)) => Some((read, creation)),
-        _ => None,
-    };
+    let metering_pair = metered_cache.pair();
     // 显式注入：handler 始终算出了 prefix_estimated_tokens（可能为 0），
     // 结合 metering_usage 反推校准后以 Some 传入 select_final_usage 选用 prefix 分支
     let prefix_estimated = Some(crate::model::usage::refine_prefix_cache_read(
@@ -810,16 +743,24 @@ pub(crate) async fn handle_non_stream_request(
     if let Some(acc) = &cache_accounting {
         acc.commit();
     }
-    let final_usage = match (&cache_accounting, metering_pair) {
+    let resolve_usage = |prefix| match (&cache_accounting, metering_pair) {
         // 断点记账：metering 未透传缓存真值时取代前缀估算
         (Some(acc), None) => acc.usage_for(final_input_tokens),
         _ => crate::cache::select_final_usage(
             final_input_tokens,
             metering_pair,
-            prefix_estimated,
+            prefix,
             fingerprint_usage,
             sim_usage,
         ),
+    };
+    let final_usage = resolve_usage(prefix_estimated);
+    // Under simulation use the same pre-credit prefix estimate as SSE. Metering/ledger still
+    // take priority. Credit inference remains local; with simulation off preserve existing behavior.
+    let client_usage = if outbound_plan.is_some() {
+        resolve_usage(Some(prefix_estimated_tokens))
+    } else {
+        final_usage
     };
 
     // 流结束后写入指纹表（仅当 credential_id 确定）
@@ -884,7 +825,7 @@ pub(crate) async fn handle_non_stream_request(
         // content 构建前已分离 thinking，且 estimate_output_tokens 只累加 text 与
         // tool_use.input（thinking 块的字段名是 "thinking"，不参与统计），
         // 因此 output_tokens 就是可见输出，直接上报真值，不再套 min(380) 上限。
-        "usage": client_usage_json(outbound_plan, final_input_tokens, final_usage, model, output_tokens)
+        "usage": client_usage_json(outbound_plan, final_input_tokens, client_usage, model, output_tokens)
     });
 
     (StatusCode::OK, Json(response_body)).into_response()
@@ -910,15 +851,25 @@ mod native_tests {
             read_percent: 50,
             write_percent: 50,
         };
-        let (input, creation, read, c5m, c1h) =
-            apply_outbound_cache_plan(Some(plan), 10_000, usage);
-        assert_eq!((input, creation, read), (4_000, 2_000, 4_000));
-        assert_eq!((c5m, c1h), (1_500, 500));
-
-        // 未开启时原样返回
+        let u = super::super::super::usage::outbound_usage(Some(plan), 10_000, usage, "json");
         assert_eq!(
-            apply_outbound_cache_plan(None, 10_000, usage),
-            (2_000, 1_000, 7_000, 750, 250)
+            (
+                u.input_tokens,
+                u.cache_creation_input_tokens,
+                u.cache_read_input_tokens
+            ),
+            (4_000, 2_000, 4_000)
+        );
+        assert_eq!(
+            (
+                u.cache_creation_5m_input_tokens,
+                u.cache_creation_1h_input_tokens
+            ),
+            (1_500, 500)
+        );
+        assert_eq!(
+            super::super::super::usage::outbound_usage(None, 10_000, usage, "json"),
+            usage
         );
     }
 

@@ -1077,7 +1077,7 @@
     "capGlobal": "Global",
     "capRules": "Custom cache structures",
     "enabled": "Simulate outbound cache",
-    "enabledDesc": "When on, the cache token split in outbound responses for every protocol (Anthropic / Claude Code / OpenAI Chat / Responses) is rewritten with the settings below; local usage stats keep the original values. Turning it on also saves the current settings below.",
+    "enabledDesc": "When on, the cache token split in outbound responses for every protocol (Anthropic / Claude Code / OpenAI Chat / Responses) is rewritten with the settings below; local usage stats keep the original values. Turning it on saves these settings. Turning it off restores original usage, not zero hits. To report only plain input, enable a single 0% read / 0% write rule.",
     "lockedHint": "Outbound cache simulation is on and the settings below are locked. Turn it off to edit them.",
     "inflation": "Global cache inflation",
     "inflationDesc": "The original cache total is scaled by this percentage before being split into cache reads and cache writes. Whole number, default 100 (no inflation); an entry's own inflation value overrides it.",
@@ -1091,7 +1091,7 @@
     "colWeight": "Weight",
     "colProbability": "Chance",
     "followGlobal": "Global {{value}}",
-    "formula": "Cache read = original cache × inflation% × read%; cache write = original cache × inflation% × (1 − read%) × write%. Anything above the total input is clamped, and the total input stays the same.",
+    "formula": "Cache budget = min(total input, original cache × inflation%). Read = budget × read%; write = (budget − read) × relative write%. The remainder is plain input. Zero original cache produces no simulated reads or writes.",
     "discard": "Discard changes",
     "fixErrors": "Fix the highlighted fields first",
     "err": {

@@ -50,12 +50,42 @@ pub(crate) mod tests {
         plan: Option<OutboundCachePlan>,
     ) -> Vec<(String, serde_json::Value)> {
         // 原始口径：总输入 20000，前缀估算命中 15000
-        let mut ctx = StreamContext::new_with_thinking("claude-sonnet-4-6", 20_000, false)
+        let ctx = StreamContext::new_with_thinking("claude-sonnet-4-6", 20_000, false)
             .with_prefix_estimated_tokens(15_000)
             .with_outbound_cache_plan(plan);
+        collect_pipeline(ctx, upstream_body()).await
+    }
+
+    pub(crate) async fn saturated_pipeline() -> Vec<(String, serde_json::Value)> {
+        // Early prefix estimate and late upstream metering both saturate the budget, but only the
+        // latter has real writes. Pack a real metering frame, just as /v1 and /cc/v1 consume it.
+        let plan = OutboundCachePlan {
+            rule_index: 0,
+            inflation_percent: 140,
+            read_percent: 90,
+            write_percent: 97,
+        };
+        let ctx = StreamContext::new_with_thinking("claude-opus-5-5", 20_000, false)
+            .with_prefix_estimated_tokens(19_800)
+            .with_outbound_cache_plan(Some(plan));
+        let mut body = encode_frame(
+            "assistantResponseEvent",
+            &serde_json::json!({"content":"hello world"}),
+        );
+        body.extend(encode_frame(
+            "meteringEvent",
+            &serde_json::json!({"unit":"credit", "unitPlural":"credits", "usage":0.42,
+           "cacheReadInputTokens":19_000, "cacheCreationInputTokens":1_000}),
+        ));
+        collect_pipeline(ctx, body).await
+    }
+
+    async fn collect_pipeline(
+        mut ctx: StreamContext,
+        body: Vec<u8>,
+    ) -> Vec<(String, serde_json::Value)> {
         let initial = ctx.generate_initial_events();
-        let response =
-            reqwest::Response::from(http::Response::new(reqwest::Body::from(upstream_body())));
+        let response = reqwest::Response::from(http::Response::new(reqwest::Body::from(body)));
         let stream = create_sse_stream_for_test(response, ctx, initial);
         let chunks: Vec<_> = stream.collect().await;
         let text: String = chunks
@@ -130,6 +160,19 @@ pub(crate) mod tests {
 
         // OpenAI 端点复用同一条管线，再由 openai 层把 message_delta.usage 换算为 OpenAI usage；
         // 换算结果见 openai::tests::outbound_cache_reaches_openai_usage
+    }
+
+    #[tokio::test]
+    async fn saturated_cache_reaches_both_anthropic_wire_snapshots() {
+        let events = saturated_pipeline().await;
+        for name in ["message_start", "message_delta"] {
+            let u = usage_of(&events, name);
+            assert_eq!(u["cache_read_input_tokens"], 18_000, "{name}: {u}");
+            assert_eq!(u["cache_creation_input_tokens"], 1_940, "{name}: {u}");
+            assert_eq!(u["input_tokens"], 60, "{name}: {u}");
+            assert_eq!(u["cache_creation"]["ephemeral_5m_input_tokens"], 1_940);
+            assert_eq!(u["cache_creation"]["ephemeral_1h_input_tokens"], 0);
+        }
     }
 
     #[tokio::test]

@@ -159,8 +159,8 @@ export function buildGuides(baseUrl: string, locale: DocsLocale): GuideSpec[] {
           'Reported cache_read / cache_creation goes through a four-tier fallback: metering truth → prefix estimate → prefix fingerprint → ratio simulation. With promptCacheAccounting on, cache_control breakpoint simulation takes over (isolated per API key + Kiro model), which tracks Anthropic accounting closer but is a local simulation, not Kiro real cost.',
         ),
         c(
-          '「缓存模拟」页可开启模拟缓存出站：所有协议对客户端上报的缓存拆分按全局膨胀比例与加权的自定义结构改写（缓存读取 = 原始缓存 × 膨胀% × 读取%，缓存写入 = 原始缓存 × 膨胀% × (1 − 读取%) × 写入%），本站点用量统计仍记录原始值。开启期间配置锁定，需先关闭才能修改。',
-          'The Cache Simulation page can turn on outbound cache simulation: the cache split reported to clients on every protocol is rewritten with a global inflation percentage and weighted custom structures (cache read = original cache × inflation% × read%, cache write = original cache × inflation% × (1 − read%) × write%), while local usage stats keep the original values. Settings are locked while it is on; turn it off to edit them.',
+          '「缓存模拟」页可开启模拟缓存出站：所有协议对客户端上报的缓存拆分按全局膨胀比例与加权的自定义结构改写（先将膨胀后的缓存限制在总输入以内，再按读取比例分配读取，按相对写入比例分配剩余缓存），本站点用量统计仍记录原始值。开启期间配置锁定，需先关闭才能修改。',
+          'The Cache Simulation page can turn on outbound cache simulation: the cache split reported to clients on every protocol is rewritten with a global inflation percentage and weighted custom structures (cap the inflated cache at total input, then apply the read percentage to that budget and the relative write percentage to the remainder), while local usage stats keep the original values. Settings are locked while it is on; turn it off to edit them.',
         ),
       ],
     },

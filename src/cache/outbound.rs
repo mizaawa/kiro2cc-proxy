@@ -9,10 +9,10 @@
 //! 同一请求的 message_start 与 message_delta 共用这份抽样结果，避免两处口径不一致。
 //!
 //! 换算（`C` = 原有链路得出的缓存总量 cache_read + cache_creation，`T` = 总输入）：
-//! - 膨胀后缓存 `I = C × 膨胀%`（规则未填膨胀时用全局膨胀，100 = 不膨胀）
+//! - 可分配缓存 `I = min(T, C × 膨胀%)`（规则未填膨胀时用全局膨胀，100 = 不膨胀）
 //! - 缓存读取 `R = I × 读取%`
-//! - 缓存写入 `W = (I − R) × 写入%`，即 `C × 膨胀% × (1 − 读取%) × 写入%`
-//! - 普通输入 `T − R − W`；`R + W` 超过 `T` 时截断（优先保留读取），总输入不变
+//! - 缓存写入 `W = (I − R) × 写入%`，对剩余可分配缓存应用相对写入比例
+//! - 普通输入 `T − R − W`；先限制缓存总量再拆分，不挤占写入，总输入不变
 
 use std::fmt;
 use std::sync::LazyLock;
@@ -269,12 +269,12 @@ impl OutboundCachePlan {
     ) -> PromptCacheUsage {
         let total = i64::from(total_input.max(0));
         let original = i64::from(cache_read.max(0)) + i64::from(cache_creation.max(0));
-        let inflated = original * i64::from(self.inflation_percent) / 100;
+        // 先限制可分配的缓存，再在同一基数上拆读写。先保读再截写会把 90/97 报成 100/0。
+        let inflated = (original * i64::from(self.inflation_percent.min(MAX_INFLATION_PERCENT))
+            / 100)
+            .min(total);
         let read = inflated * i64::from(self.read_percent.min(100)) / 100;
         let write = (inflated - read) * i64::from(self.write_percent.min(100)) / 100;
-        // 截断到总输入内，优先保留读取
-        let read = read.min(total);
-        let write = write.min(total - read);
         let input = total - read - write;
         // total ≤ i32::MAX，三者均落在 [0, total]，转换不会溢出
         let (read, write, input) = (read as i32, write as i32, input as i32);
@@ -447,13 +447,49 @@ mod tests {
     }
 
     #[test]
-    fn apply_clamps_to_total_input_preferring_read() {
-        // C = 1000，膨胀 500% → I = 5000；总输入只有 1200
-        let u = plan(500, 90, 100).apply(1200, 1000, 0, 0.0);
-        assert_eq!(u.cache_read_input_tokens, 1200);
-        assert_eq!(u.cache_creation_input_tokens, 0);
-        assert_eq!(u.input_tokens, 0);
-        assert_eq!(u.total_input_tokens(), 1200);
+    fn saturated_budget_preserves_configured_writes() {
+        // 现场配置：原始 10 万缓存，140% 膨胀。旧版先分给 read 会把写入挤成 0。
+        let u = plan(140, 90, 97).apply(100_000, 95_000, 5_000, 0.25);
+        assert_eq!(u.cache_read_input_tokens, 90_000);
+        assert_eq!(u.cache_creation_input_tokens, 9_700);
+        assert_eq!(u.input_tokens, 300);
+        assert_eq!(
+            (
+                u.cache_creation_5m_input_tokens,
+                u.cache_creation_1h_input_tokens
+            ),
+            (7_275, 2_425)
+        );
+        assert_eq!(u.total_input_tokens(), 100_000);
+    }
+
+    #[test]
+    fn all_configured_percentages_obey_the_capped_budget() {
+        // 覆盖权重表中的区间边界，不依赖随机抽中某条规则。
+        for total in [0, 1, 99, 103_700, i32::MAX] {
+            for inflation in [0, 100, 140, 150, 155, 165, MAX_INFLATION_PERCENT] {
+                let budget = (i64::from(total) * i64::from(inflation) / 100).min(i64::from(total));
+                for read in [0, 3, 5, 30, 65, 70, 75, 90, 99, 100] {
+                    for write in [0, 97, 98, 99, 100] {
+                        let u = plan(inflation, read, write).apply(total, total, 0, 0.5);
+                        let r = budget * i64::from(read) / 100;
+                        let w = (budget - r) * i64::from(write) / 100;
+                        assert_eq!(
+                            (
+                                i64::from(u.cache_read_input_tokens),
+                                i64::from(u.cache_creation_input_tokens)
+                            ),
+                            (r, w)
+                        );
+                        assert_eq!(u.total_input_tokens(), total);
+                        assert_eq!(
+                            u.cache_creation_5m_input_tokens + u.cache_creation_1h_input_tokens,
+                            u.cache_creation_input_tokens
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

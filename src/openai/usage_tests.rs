@@ -112,7 +112,7 @@ async fn start_only_compaction_opt_out_and_errors() {
     assert_eq!(end["usage"]["input_tokens_details"]["cached_tokens"], 9);
     assert_eq!(end["usage"]["total_tokens"], 10);
     assert_eq!(end["output"][0]["type"], "compaction");
-    let missing = frames(&wire(&[stop.clone()], Box::new(responses(false))).await);
+    let missing = frames(&wire(std::slice::from_ref(&stop), Box::new(responses(false))).await);
     assert!(missing.last().unwrap()["response"]["usage"].is_null());
     let failed = [
         start,
@@ -154,7 +154,9 @@ fn nonstream_rewrite_reaches_chat_responses_and_compaction_once() {
         (0, 700, config(100, 100, 100), 700, 0),     // all original cache was a write
         (500, 200, config(0, 100, 100), 0, 700),     // outbound writes are not hits
         (500, 200, config(100, 100, 1000), 1000, 0), // inflation clamps to total
-        (0, 0, config(100, 100, 1000), 0, 0),        // no cache to rewrite
+        (950, 50, config(90, 97, 140), 900, 97), // inflation saturates, must not starve creation
+        (950, 50, config(0, 0, 140), 0, 0),      // enabled zero row is distinct from disabled
+        (0, 0, config(100, 100, 1000), 0, 0),    // no cache to rewrite
     ] {
         let usage = PromptCacheUsage {
             input_tokens: 1000 - raw_read - raw_write,
@@ -191,6 +193,32 @@ fn nonstream_rewrite_reaches_chat_responses_and_compaction_once() {
                 json!({"input_tokens":input,"output_tokens":7,"total_tokens":input+7,"input_tokens_details":{"cached_tokens":cached}})
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn saturated_anthropic_stream_preserves_write_in_both_openai_totals() {
+    let events =
+        crate::anthropic::handlers::tests::outbound_cache::tests::saturated_pipeline().await;
+    let borrowed: Vec<_> = events
+        .iter()
+        .map(|(name, data)| (name.as_str(), data.clone()))
+        .collect();
+    let chat = frames(
+        &wire(
+            &borrowed,
+            Box::new(ChatStreamConverter::new("client", true)),
+        )
+        .await,
+    );
+    let u = &chat.last().unwrap()["usage"];
+    assert_eq!(u["prompt_tokens"], 20_000);
+    assert_eq!(u["prompt_tokens_details"]["cached_tokens"], 18_000);
+    for compact in [false, true] {
+        let resp = frames(&wire(&borrowed, Box::new(responses(compact))).await);
+        let u = &resp.last().unwrap()["response"]["usage"];
+        assert_eq!(u["input_tokens"], 20_000);
+        assert_eq!(u["input_tokens_details"]["cached_tokens"], 18_000);
     }
 }
 

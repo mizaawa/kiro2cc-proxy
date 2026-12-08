@@ -16,5 +16,6 @@ pub use base::Event;
 pub use code_reference::CodeReferenceEvent;
 pub use context_usage::ContextUsageEvent;
 
+pub(crate) use metering::MeteredCache;
 pub use metering::MeteringEvent;
 pub use tool_use::ToolUseEvent;

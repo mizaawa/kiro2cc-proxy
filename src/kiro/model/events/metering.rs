@@ -21,6 +21,28 @@ pub struct MeteringEvent {
     pub cache_creation_input_tokens: Option<i32>,
 }
 
+/// 桥接的一轮上游调用内：缓存计数是按字段覆盖的快照，不是增量；缺失不等于零。
+#[derive(Default)]
+pub(crate) struct MeteredCache {
+    read: Option<i32>,
+    creation: Option<i32>,
+}
+
+impl MeteredCache {
+    pub(crate) fn update(&mut self, event: &MeteringEvent) {
+        if let Some(n) = event.cache_read_input_tokens.filter(|n| *n >= 0) {
+            self.read = Some(n);
+        }
+        if let Some(n) = event.cache_creation_input_tokens.filter(|n| *n >= 0) {
+            self.creation = Some(n);
+        }
+    }
+
+    pub(crate) fn pair(&self) -> Option<(i32, i32)> {
+        self.read.zip(self.creation)
+    }
+}
+
 impl EventPayload for MeteringEvent {
     fn from_frame(frame: &Frame) -> ParseResult<Self> {
         frame.payload_as_json()

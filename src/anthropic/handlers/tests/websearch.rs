@@ -111,7 +111,7 @@ mod tests {
             .with_prefix_estimated_tokens(53_650);
         assert_eq!(
             ctx.derive_report_cache_usage(53_776, Some(9.99), 0),
-            (53_776, 0, 0)
+            crate::cache::PromptCacheUsage::uncached(53_776)
         );
         let response = reqwest::Response::from(http::Response::new(body_dummy_bytes()));
         let outcome = BridgeRoundOutcome::Continued(
@@ -125,7 +125,11 @@ mod tests {
         let harvest = harvest_bridge_round(outcome, "tu-cont-1", &mut ctx);
         assert_eq!(
             ctx.derive_report_cache_usage(53_776, Some(9.99), 0),
-            (126, 0, 53_650)
+            crate::cache::PromptCacheUsage {
+                input_tokens: 126,
+                cache_read_input_tokens: 53_650,
+                ..Default::default()
+            }
         );
         assert!(!harvest.finished, "Continued 应换入续流，finished=false");
         assert_eq!(

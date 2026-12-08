@@ -168,7 +168,11 @@ mod tests {
         // 末尾 message_delta 走同一派生逻辑，三元组必须一致
         assert_eq!(
             ctx.derive_report_cache_usage(45409, None, 0),
-            (9061, 0, 36348)
+            crate::cache::PromptCacheUsage {
+                input_tokens: 9061,
+                cache_read_input_tokens: 36348,
+                ..Default::default()
+            }
         );
     }
 
