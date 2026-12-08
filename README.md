@@ -380,7 +380,7 @@ Region [默认: us-east-1]:
 
 ### 方式一：Docker Compose + GHCR 预构建镜像（推荐）
 
-推荐直接使用 `ghcr.io/tsinhzl/kiro2cc-proxy` 预构建镜像部署，无需克隆仓库、安装 Rust / Node.js 或本地编译。镜像支持 `linux/amd64` 和 `linux/arm64`，Docker 会自动选择匹配的架构。
+推荐直接使用 `ghcr.io/mizaawa/kiro2cc-proxy` 预构建镜像部署，无需克隆仓库、安装 Rust / Node.js 或本地编译。镜像支持 `linux/amd64` 和 `linux/arm64`，Docker 会自动选择匹配的架构。
 
 **前置要求**：服务器已安装 Docker 和 Docker Compose（支持 `docker compose` 命令），并能访问 `ghcr.io`。
 
@@ -400,7 +400,7 @@ cd /opt/kiro2cc-proxy
 cat > docker-compose.yml <<'EOF'
 services:
   kiro2cc-proxy:
-    image: ghcr.io/tsinhzl/kiro2cc-proxy:latest
+    image: ghcr.io/mizaawa/kiro2cc-proxy:latest
     container_name: kiro2cc-proxy
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -477,7 +477,7 @@ docker compose up -d
 
 ### 方式二：克隆仓库 + Docker Compose
 
-保留原有的仓库克隆部署方式，适合希望直接复用仓库配置文件的用户。此方式默认同样拉取 `ghcr.io/tsinhzl/kiro2cc-proxy:latest`，不会在本地编译镜像；无需仓库文件时，优先使用上面的推荐方式。
+保留原有的仓库克隆部署方式，适合希望直接复用仓库配置文件的用户。此方式默认同样拉取 `ghcr.io/mizaawa/kiro2cc-proxy:latest`，不会在本地编译镜像；无需仓库文件时，优先使用上面的推荐方式。
 
 **前置要求**：已安装 Git、Docker 和 Docker Compose，并能访问 GitHub 和 `ghcr.io`。
 
@@ -486,7 +486,7 @@ docker compose up -d
 以下命令用于首次部署，目标目录应不存在；已有仓库直接进入原目录，不要重复克隆。两种 Docker 方式任选其一，不要在同一部署目录混用初始化步骤。
 
 ```bash
-git clone https://github.com/TsinHzl/kiro2cc-proxy.git /opt/kiro2cc-proxy
+git clone https://github.com/mizaawa/kiro2cc-proxy.git /opt/kiro2cc-proxy
 cd /opt/kiro2cc-proxy
 ```
 
@@ -530,7 +530,7 @@ docker compose pull
 docker compose up -d
 ```
 
-仅更新镜像时可省略 `git pull`。仓库 Compose 默认使用 `latest`；若通过 `IMAGE_OWNER` / `IMAGE_TAG` 环境变量或 `.env` 覆盖默认值，请先确认实际镜像来源和标签。固定版本需先将 `IMAGE_TAG` 改为目标已发布版本，再拉取并重建容器。
+仅更新镜像时可省略 `git pull`。仓库 Compose 默认使用 `ghcr.io/mizaawa/kiro2cc-proxy:latest`。例如，要让已有部署固定到 `v3.6.10`，请在部署目录的 `.env` 中设置 `IMAGE_OWNER=mizaawa` 和 `IMAGE_TAG=v3.6.10`（各占一行）。拉取前运行 `docker compose config --images` 核对实际地址，避免 shell 环境变量覆盖 `.env`。
 
 ### 方式三：systemd 一键安装
 

@@ -3,7 +3,7 @@
 ## 镜像地址
 
 ```
-ghcr.io/tsinhzl/kiro2cc-proxy:latest
+ghcr.io/mizaawa/kiro2cc-proxy:latest
 ```
 
 ## 前置要求
@@ -31,7 +31,7 @@ mkdir -p ~/kiro2cc-proxy/data
 cat > ~/kiro2cc-proxy/docker-compose.yml << 'EOF'
 services:
   kiro2cc-proxy:
-    image: ghcr.io/tsinhzl/kiro2cc-proxy:latest
+    image: ghcr.io/mizaawa/kiro2cc-proxy:latest
     container_name: kiro2cc-proxy
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -149,7 +149,7 @@ New API 配 4 个渠道，自动负载均衡。50 并发分散到 4 个 IP，每
 ```yaml
 services:
   kiro2cc-proxy-1:
-    image: ghcr.io/tsinhzl/kiro2cc-proxy:latest
+    image: ghcr.io/mizaawa/kiro2cc-proxy:latest
     container_name: kiro2cc-proxy-1
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -160,7 +160,7 @@ services:
     restart: unless-stopped
 
   kiro2cc-proxy-2:
-    image: ghcr.io/tsinhzl/kiro2cc-proxy:latest
+    image: ghcr.io/mizaawa/kiro2cc-proxy:latest
     container_name: kiro2cc-proxy-2
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -231,6 +231,10 @@ docker compose pull && docker compose up -d
 
 如果镜像 tag 是 `latest`，本地有缓存时 Docker 不会自动拉取新版本，必须显式 `pull`。
 
+### 拉取指定版本时提示 `manifest unknown`
+
+运行 `docker compose config --images` 查看实际镜像地址。以 `v3.6.10` 为例，应为 `ghcr.io/mizaawa/kiro2cc-proxy:v3.6.10`。如果地址不同，修改 `image:`，或（使用仓库 Compose 时）检查 `.env` 和 shell 中的 `IMAGE_OWNER` / `IMAGE_TAG`。新建的 GitHub Release 不等于镜像已经可用；须等 [Docker 构建工作流](https://github.com/mizaawa/kiro2cc-proxy/actions/workflows/docker-build.yaml) 发布对应标签。
+
 ### 两台服务器功能不一致
 
 检查两台服务器使用的镜像 owner 是否相同：
@@ -239,7 +243,7 @@ docker compose pull && docker compose up -d
 docker ps --format "{{.Image}}"
 ```
 
-正确的镜像地址为 `ghcr.io/tsinhzl/kiro2cc-proxy:latest`。如果使用了其他 owner 的镜像（如 `dev-longshun`），拉取的是别人发布的版本，不会包含本项目的最新改动。
+正确的镜像地址为 `ghcr.io/mizaawa/kiro2cc-proxy:latest`。如果使用了其他 owner 的镜像（如 `dev-longshun`），拉取的是别人发布的版本，不会包含本项目的最新改动。
 
 ### 服务器配置低，无法本地构建
 
@@ -250,4 +254,4 @@ docker compose pull
 docker compose up -d
 ```
 
-镜像在每次打 `v*` tag 时由 GitHub Actions 自动构建并推送到 `ghcr.io/tsinhzl/kiro2cc-proxy:latest`。
+镜像在每次打 `v*` tag 时由 GitHub Actions 自动构建并推送到 `ghcr.io/mizaawa/kiro2cc-proxy:latest`。

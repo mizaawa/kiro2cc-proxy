@@ -3,7 +3,7 @@
 ## 镜像地址
 
 ```
-ghcr.io/tsinhzl/kiro2cc-proxy:latest
+ghcr.io/mizaawa/kiro2cc-proxy:latest
 ```
 
 ## 部署步骤

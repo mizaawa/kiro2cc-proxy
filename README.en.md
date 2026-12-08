@@ -376,7 +376,7 @@ Press `Ctrl+C` in the PowerShell window, or close the window.
 
 ### Option 1: Docker Compose + GHCR Prebuilt Image (Recommended)
 
-Deploy directly with the prebuilt `ghcr.io/tsinhzl/kiro2cc-proxy` image. No repository clone, Rust / Node.js installation, or local compilation is required. Images support `linux/amd64` and `linux/arm64`; Docker automatically selects the matching architecture.
+Deploy directly with the prebuilt `ghcr.io/mizaawa/kiro2cc-proxy` image. No repository clone, Rust / Node.js installation, or local compilation is required. Images support `linux/amd64` and `linux/arm64`; Docker automatically selects the matching architecture.
 
 **Requirements**: Docker and Docker Compose (supporting the `docker compose` command) installed on the server, with network access to `ghcr.io`.
 
@@ -396,7 +396,7 @@ cd /opt/kiro2cc-proxy
 cat > docker-compose.yml <<'EOF'
 services:
   kiro2cc-proxy:
-    image: ghcr.io/tsinhzl/kiro2cc-proxy:latest
+    image: ghcr.io/mizaawa/kiro2cc-proxy:latest
     container_name: kiro2cc-proxy
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -473,7 +473,7 @@ The `pull` command only downloads the image. The subsequent `up -d` recreates th
 
 ### Option 2: Repository Clone + Docker Compose
 
-The original repository-clone workflow remains available for users who prefer to reuse the repository's configuration files. It also pulls `ghcr.io/tsinhzl/kiro2cc-proxy:latest` by default, without building the image locally. Prefer the recommended option above if you do not need the repository files.
+The original repository-clone workflow remains available for users who prefer to reuse the repository's configuration files. It also pulls `ghcr.io/mizaawa/kiro2cc-proxy:latest` by default, without building the image locally. Prefer the recommended option above if you do not need the repository files.
 
 **Requirements**: Git, Docker, and Docker Compose installed, with access to GitHub and `ghcr.io`.
 
@@ -482,7 +482,7 @@ The original repository-clone workflow remains available for users who prefer to
 These commands are for a new deployment; the target directory should not already exist. For an existing clone, enter its original directory instead. Choose one Docker deployment method rather than mixing initialization steps in the same directory.
 
 ```bash
-git clone https://github.com/TsinHzl/kiro2cc-proxy.git /opt/kiro2cc-proxy
+git clone https://github.com/mizaawa/kiro2cc-proxy.git /opt/kiro2cc-proxy
 cd /opt/kiro2cc-proxy
 ```
 
@@ -526,7 +526,7 @@ docker compose pull
 docker compose up -d
 ```
 
-Skip `git pull` if you only need to update the image. The repository's Compose file defaults to `latest`. If you override `IMAGE_OWNER` / `IMAGE_TAG` through environment variables or `.env`, check the actual image source and tag first. For a pinned version, change `IMAGE_TAG` to the desired published version before pulling and recreating the container.
+Skip `git pull` if you only need to update the image. The repository's Compose file defaults to `ghcr.io/mizaawa/kiro2cc-proxy:latest`. To pin an existing deployment to `v3.6.10`, for example, set `IMAGE_OWNER=mizaawa` and `IMAGE_TAG=v3.6.10` on separate lines in the deployment directory's `.env`. Run `docker compose config --images` before pulling to check the resolved image: shell variables take precedence over `.env`.
 
 ### Option 3: systemd One-Click Install
 
