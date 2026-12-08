@@ -69,6 +69,20 @@ const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub fn build_release_notes() -> Vec<ReleaseNote> {
     let mut notes = vec![
         ReleaseNote {
+            version: "3.6.11".to_string(),
+            is_latest: false,
+            groups: vec![fix_group(vec![
+                Bilingual::new(
+                    "修复缓存膨胀后读取挤占写入导致出站显示 100% 命中、0 写入：先把缓存限制在总输入内，再按已保存规则拆分读取、相对写入和普通输入。本站用量记录不参与改写。",
+                    "Cap the inflated cache budget before splitting it: high inflation no longer turns configured writes into 100% hits. Local usage records remain unchanged.",
+                ),
+                Bilingual::new(
+                    "统一 Messages、Claude Code、Chat 和 Responses 的出站缓存口径；Anthropic 首尾帧均包含 5 分钟和 1 小时写入明细。关闭模拟恢复原始统计，不等于禁用上游缓存。",
+                    "Unify simulated usage across Messages, Claude Code, Chat and Responses. Anthropic start and final usage both carry the 5m/1h write breakdown. Turning simulation off restores original accounting; it does not disable upstream caching.",
+                ),
+            ])],
+        },
+        ReleaseNote {
             version: "3.6.10".to_string(),
             is_latest: false,
             groups: vec![fix_group(vec![
