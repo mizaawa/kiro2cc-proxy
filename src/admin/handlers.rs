@@ -504,76 +504,284 @@ fn persist_show_session_credits(
     })
 }
 
-/// GET /api/admin/config/outbound-cache
-/// 获取出站缓存模拟配置
-pub async fn get_outbound_cache() -> impl IntoResponse {
-    Json(crate::cache::outbound::outbound_cache_config())
+/// GET /api/admin/cache-profiles
+/// 列出所有出站缓存配置，附带每份被多少个 API Key 选用
+pub async fn list_cache_profiles(State(state): State<AdminState>) -> impl IntoResponse {
+    Json(cache_profile_list(&state))
 }
 
-/// PUT /api/admin/config/outbound-cache
-/// 整体替换出站缓存模拟配置（校验、持久化成功后热更新；仅影响之后的新请求）
-pub async fn set_outbound_cache(
-    State(state): State<AdminState>,
+fn cache_profile_list(state: &AdminState) -> super::types::CacheProfileListResponse {
+    let keys = state
+        .api_key_manager
+        .as_ref()
+        .map(|m| m.list())
+        .unwrap_or_default();
+    let profiles = crate::cache::outbound::outbound_cache_profiles()
+        .into_iter()
+        .map(|profile| {
+            let key_count = keys
+                .iter()
+                .filter(|k| k.cache_profile_id.as_deref() == Some(profile.id.as_str()))
+                .count();
+            super::types::CacheProfileItem { profile, key_count }
+        })
+        .collect();
+    super::types::CacheProfileListResponse { profiles }
+}
+
+fn cache_profile_bad_request(message: impl Into<String>) -> Response {
+    let error = super::types::AdminErrorResponse::invalid_request(message);
+    (axum::http::StatusCode::BAD_REQUEST, Json(error)).into_response()
+}
+
+#[allow(clippy::result_large_err)]
+fn parse_cache_profile_input(
     payload: Result<
-        Json<crate::cache::outbound::OutboundCacheConfig>,
+        Json<crate::cache::outbound::OutboundCacheProfileInput>,
         axum::extract::rejection::JsonRejection,
     >,
-) -> impl IntoResponse {
-    let Json(payload) = match payload {
-        Ok(p) => p,
-        Err(e) => {
-            let error = super::types::AdminErrorResponse::invalid_request(format!(
-                "缓存模拟配置格式错误: {}",
-                e.body_text()
-            ));
-            return (axum::http::StatusCode::BAD_REQUEST, Json(error)).into_response();
-        }
-    };
-    if let Err(msg) = payload.validate() {
-        let error = super::types::AdminErrorResponse::invalid_request(msg);
-        return (axum::http::StatusCode::BAD_REQUEST, Json(error)).into_response();
-    }
+) -> Result<crate::cache::outbound::OutboundCacheProfileInput, Response> {
+    let Json(input) = payload
+        .map_err(|e| cache_profile_bad_request(format!("缓存配置格式错误: {}", e.body_text())))?;
+    let input = input.normalized();
+    input.validate().map_err(cache_profile_bad_request)?;
+    Ok(input)
+}
 
-    // 热更新在锁内执行，保证内存与磁盘写入顺序一致（见 set_suggestion_mode 注释）
-    let _guard = state.persist_lock.lock();
+/// 校验、持久化后热更新整组配置。调用方须持有 `persist_lock`。
+#[allow(clippy::result_large_err)]
+fn commit_cache_profiles(
+    state: &AdminState,
+    profiles: Vec<crate::cache::outbound::OutboundCacheProfile>,
+) -> Result<(), Response> {
+    crate::cache::outbound::validate_profiles(&profiles).map_err(cache_profile_bad_request)?;
     if let Some(ref config_path) = state.config_path
-        && let Err(e) = persist_outbound_cache(config_path, &payload)
+        && let Err(e) = persist_cache_profiles(config_path, &profiles)
     {
-        tracing::error!("持久化出站缓存模拟配置失败: {}", e);
+        tracing::error!("持久化出站缓存配置失败: {}", e);
         let error =
             super::types::AdminErrorResponse::internal_error("配置保存失败，运行时仍使用原配置");
-        return (
+        return Err((
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!(error)),
         )
-            .into_response();
+            .into_response());
     }
-    crate::cache::outbound::set_outbound_cache_config(payload.clone());
-    tracing::info!(
-        enabled = payload.enabled,
-        zero_cache_on_non_stream = payload.zero_cache_on_non_stream,
-        inflation_percent = payload.inflation_percent,
-        rules = payload.rules.len(),
-        "出站缓存模拟配置已更新"
-    );
+    crate::cache::outbound::set_outbound_cache_profiles(profiles);
+    Ok(())
+}
 
-    Json(SuccessResponse::new(if payload.enabled {
-        "模拟缓存出站已开启"
+fn cache_profile_not_found(id: &str) -> Response {
+    let error = super::types::AdminErrorResponse::not_found(format!("缓存配置 {id} 不存在"));
+    (axum::http::StatusCode::NOT_FOUND, Json(error)).into_response()
+}
+
+/// POST /api/admin/cache-profiles
+/// 新建一份出站缓存配置（名称与缓存结构不能与已有配置重复）
+pub async fn create_cache_profile(
+    State(state): State<AdminState>,
+    payload: Result<
+        Json<crate::cache::outbound::OutboundCacheProfileInput>,
+        axum::extract::rejection::JsonRejection,
+    >,
+) -> Response {
+    let input = match parse_cache_profile_input(payload) {
+        Ok(input) => input,
+        Err(resp) => return resp,
+    };
+    let _guard = state.persist_lock.lock();
+    let mut profiles = crate::cache::outbound::outbound_cache_profiles();
+    let profile = input.into_profile(crate::cache::outbound::new_profile_id());
+    profiles.push(profile.clone());
+    if let Err(resp) = commit_cache_profiles(&state, profiles) {
+        return resp;
+    }
+    tracing::info!(
+        id = %profile.id,
+        rules = profile.rules.len(),
+        inflation_percent = profile.inflation_percent,
+        zero_cache_on_non_stream = profile.zero_cache_on_non_stream,
+        "出站缓存配置已新建"
+    );
+    (
+        axum::http::StatusCode::CREATED,
+        Json(super::types::CacheProfileItem {
+            profile,
+            key_count: 0,
+        }),
+    )
+        .into_response()
+}
+
+/// PUT /api/admin/cache-profiles/{id}
+/// 修改一份出站缓存配置（立即对选用它的 API Key 的新请求生效）
+pub async fn update_cache_profile(
+    State(state): State<AdminState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    payload: Result<
+        Json<crate::cache::outbound::OutboundCacheProfileInput>,
+        axum::extract::rejection::JsonRejection,
+    >,
+) -> Response {
+    let input = match parse_cache_profile_input(payload) {
+        Ok(input) => input,
+        Err(resp) => return resp,
+    };
+    let _guard = state.persist_lock.lock();
+    let mut profiles = crate::cache::outbound::outbound_cache_profiles();
+    let Some(slot) = profiles.iter_mut().find(|p| p.id == id) else {
+        return cache_profile_not_found(&id);
+    };
+    *slot = input.into_profile(id.clone());
+    let profile = slot.clone();
+    if let Err(resp) = commit_cache_profiles(&state, profiles) {
+        return resp;
+    }
+    tracing::info!(
+        id = %profile.id,
+        rules = profile.rules.len(),
+        inflation_percent = profile.inflation_percent,
+        zero_cache_on_non_stream = profile.zero_cache_on_non_stream,
+        "出站缓存配置已更新"
+    );
+    let key_count = state.api_key_manager.as_ref().map_or(0, |m| {
+        m.list()
+            .iter()
+            .filter(|k| k.cache_profile_id.as_deref() == Some(id.as_str()))
+            .count()
+    });
+    Json(super::types::CacheProfileItem { profile, key_count }).into_response()
+}
+
+/// DELETE /api/admin/cache-profiles/{id}
+/// 删除一份出站缓存配置；选用它的 API Key 改回透传
+pub async fn delete_cache_profile(
+    State(state): State<AdminState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    let _guard = state.persist_lock.lock();
+    let mut profiles = crate::cache::outbound::outbound_cache_profiles();
+    let before = profiles.len();
+    profiles.retain(|p| p.id != id);
+    if profiles.len() == before {
+        return cache_profile_not_found(&id);
+    }
+    if let Err(resp) = commit_cache_profiles(&state, profiles) {
+        return resp;
+    }
+    // 运行时已找不到该配置，选用它的 Key 本就按透传处理；这里把引用清掉，避免残留悬空 ID
+    let cleared = match state
+        .api_key_manager
+        .as_ref()
+        .map(|m| m.clear_cache_profile(&id))
+    {
+        Some(Ok(n)) => n,
+        Some(Err(e)) => {
+            tracing::error!(id = %id, "清除 API Key 缓存策略引用失败: {}", e);
+            0
+        }
+        None => 0,
+    };
+    tracing::info!(id = %id, keys_reset = cleared, "出站缓存配置已删除");
+    Json(SuccessResponse::new(if cleared > 0 {
+        format!("缓存配置已删除，{cleared} 个 API Key 已改为透传")
     } else {
-        "缓存模拟配置已保存"
+        "缓存配置已删除".to_string()
     }))
     .into_response()
 }
 
-/// 将出站缓存模拟配置写回 config.json
-fn persist_outbound_cache(
+/// 将出站缓存配置列表写回 config.json，并移除旧版全局配置键
+fn persist_cache_profiles(
     config_path: &std::path::Path,
-    config: &crate::cache::outbound::OutboundCacheConfig,
+    profiles: &[crate::cache::outbound::OutboundCacheProfile],
 ) -> anyhow::Result<()> {
-    let value = serde_json::to_value(config)?;
+    let value = serde_json::to_value(profiles)?;
     persist_config_field(config_path, |json| {
-        json["outboundCacheSimulation"] = value;
+        json["outboundCacheProfiles"] = value;
+        if let Some(map) = json.as_object_mut() {
+            map.remove("outboundCacheSimulation");
+        }
     })
+}
+
+/// 启动时确定出站缓存配置列表（main.rs 调用一次，此时尚未开始服务请求）。
+///
+/// - config.json 已有 `outboundCacheProfiles`：去掉不合法或重复的条目后直接使用。
+/// - 只有 3.6.13 及更早的全局 `outboundCacheSimulation`：迁移为一份固定 ID 的「默认配置」。
+///   旧版主开关开启时，所有尚未选择缓存策略的 API Key 选用该配置，保持原有上报口径；
+///   主开关关闭时不改任何 Key（保持透传），规则仍保留在配置里。迁移前先备份 config.json，
+///   写回时删除旧键。中途失败下次启动会重跑：配置 ID 固定，Key 只补未选择的，结果一致。
+pub fn load_outbound_cache_profiles(
+    config_path: &std::path::Path,
+    stored: Option<Vec<crate::cache::outbound::OutboundCacheProfile>>,
+    legacy: Option<&crate::cache::outbound::LegacyOutboundCacheConfig>,
+    api_keys: Option<&crate::model::api_key::ApiKeyManager>,
+) -> Vec<crate::cache::outbound::OutboundCacheProfile> {
+    use crate::cache::outbound::sanitize_profiles;
+    if let Some(stored) = stored {
+        if legacy.is_some() {
+            tracing::warn!(
+                "config.json 同时存在 outboundCacheProfiles 与旧版 outboundCacheSimulation，已忽略旧版配置"
+            );
+        }
+        let (profiles, warnings) = sanitize_profiles(stored);
+        for w in warnings {
+            tracing::error!("{}", w);
+        }
+        return profiles;
+    }
+    let Some(legacy) = legacy else {
+        return Vec::new();
+    };
+    let profile = legacy.to_profile();
+    let profiles = match profile.validate() {
+        Ok(()) => vec![profile],
+        Err(e) => {
+            tracing::error!("旧版出站缓存模拟配置无效，未迁移: {}", e);
+            return Vec::new();
+        }
+    };
+
+    if config_path.exists() {
+        let backup = config_path.with_extension("json.pre-cache-profiles.bak");
+        if !backup.exists()
+            && let Err(e) = std::fs::copy(config_path, &backup)
+        {
+            tracing::error!("迁移前备份 config.json 失败，本次不写回: {}", e);
+            return profiles;
+        }
+    }
+
+    if legacy.enabled {
+        match api_keys.map(|m| m.assign_cache_profile_to_unset(&profiles[0].id)) {
+            Some(Ok(n)) => tracing::info!(
+                "旧版全局缓存模拟已迁移为「{}」，{} 个 API Key 已选用该配置",
+                profiles[0].name,
+                n
+            ),
+            Some(Err(e)) => {
+                tracing::error!("迁移旧版缓存模拟时写入 API Key 失败，下次启动重试: {}", e);
+                return profiles;
+            }
+            None => {}
+        }
+    } else {
+        tracing::info!(
+            "旧版全局缓存模拟已迁移为「{}」；原主开关为关闭，API Key 保持透传",
+            profiles[0].name
+        );
+        if legacy.zero_cache_on_non_stream {
+            tracing::warn!(
+                "旧版「同步请求不计缓存」开关已随「{}」保留，但不再全局生效；需要时在 API Key 的缓存策略中选用该配置",
+                profiles[0].name
+            );
+        }
+    }
+    if let Err(e) = persist_cache_profiles(config_path, &profiles) {
+        tracing::error!("写回迁移后的缓存配置失败，下次启动重试: {}", e);
+    }
+    profiles
 }
 
 /// GET /api/admin/config/cli-protocol
@@ -1089,46 +1297,146 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    #[test]
-    fn test_persist_outbound_cache_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("kiro2cc_outbound_{}", uuid::Uuid::new_v4()));
+    fn profile(id: &str, name: &str) -> crate::cache::outbound::OutboundCacheProfile {
+        crate::cache::outbound::OutboundCacheProfile {
+            id: id.to_string(),
+            name: name.to_string(),
+            zero_cache_on_non_stream: false,
+            inflation_percent: 100,
+            rules: vec![Default::default()],
+        }
+    }
+
+    fn temp_config(body: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("kiro2cc_profiles_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.json");
-        std::fs::write(&path, r#"{"port": 5678, "adminPsw": "x"}"#).unwrap();
+        std::fs::write(&path, body).unwrap();
+        (dir, path)
+    }
 
-        let mut cfg = crate::cache::outbound::OutboundCacheConfig {
-            enabled: true,
-            zero_cache_on_non_stream: true,
-            inflation_percent: 130,
-            ..Default::default()
-        };
-        cfg.rules[0].weight = 4;
-        persist_outbound_cache(&path, &cfg).unwrap();
+    fn read_json(path: &std::path::Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
 
-        let json: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        // 其他字段保持不变
+    #[test]
+    fn test_persist_cache_profiles_roundtrip_and_drops_legacy_key() {
+        let (dir, path) = temp_config(
+            r#"{"port": 5678, "adminPsw": "x", "outboundCacheSimulation": {"enabled": true}}"#,
+        );
+        let mut p = profile("cp-1", "A");
+        p.zero_cache_on_non_stream = true;
+        p.inflation_percent = 130;
+        p.rules[0].weight = 4;
+        persist_cache_profiles(&path, std::slice::from_ref(&p)).unwrap();
+
+        let json = read_json(&path);
         assert_eq!(json["port"], 5678);
         assert_eq!(json["adminPsw"], "x");
-        assert_eq!(json["outboundCacheSimulation"]["enabled"], true);
-        assert_eq!(
-            json["outboundCacheSimulation"]["zeroCacheOnNonStream"],
-            true
-        );
-        assert_eq!(json["outboundCacheSimulation"]["inflationPercent"], 130);
-        assert_eq!(
-            json["outboundCacheSimulation"]["rules"][0]["readPercent"],
-            "90"
-        );
-        assert_eq!(
-            json["outboundCacheSimulation"]["rules"][0]["writePercent"],
-            "60"
-        );
-        assert_eq!(json["outboundCacheSimulation"]["rules"][0]["weight"], 4);
+        assert!(json.get("outboundCacheSimulation").is_none());
+        let saved = &json["outboundCacheProfiles"][0];
+        assert_eq!(saved["id"], "cp-1");
+        assert_eq!(saved["zeroCacheOnNonStream"], true);
+        assert_eq!(saved["inflationPercent"], 130);
+        assert_eq!(saved["rules"][0]["readPercent"], "90");
+        assert_eq!(saved["rules"][0]["weight"], 4);
 
-        // 落盘内容能被 Config 读回
         let back: crate::model::config::Config = serde_json::from_value(json).unwrap();
-        assert_eq!(back.outbound_cache_simulation, cfg);
+        assert_eq!(back.outbound_cache_profiles, Some(vec![p]));
+        assert!(back.outbound_cache_simulation.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_load_profiles_migrates_enabled_legacy_config_once() {
+        let legacy_body = r#"{"port": 1, "outboundCacheSimulation": {"enabled": true,
+            "inflationPercent": 140, "rules": [{"readPercent": "90", "writePercent": "97", "weight": 1}]}}"#;
+        let (dir, path) = temp_config(legacy_body);
+        let keys = crate::model::api_key::ApiKeyManager::load(dir.join("api_keys.json")).unwrap();
+        let plain = keys
+            .create("plain".into(), None, None, None, None, None, None)
+            .unwrap();
+        let config: crate::model::config::Config = serde_json::from_str(legacy_body).unwrap();
+
+        let loaded = load_outbound_cache_profiles(
+            &path,
+            config.outbound_cache_profiles.clone(),
+            config.outbound_cache_simulation.as_ref(),
+            Some(&keys),
+        );
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, crate::cache::outbound::LEGACY_PROFILE_ID);
+        assert_eq!(loaded[0].inflation_percent, 140);
+        // 旧版开启 → 已有 Key 继续按原规则上报
+        let key = keys.list().into_iter().find(|k| k.id == plain.id).unwrap();
+        assert_eq!(key.cache_profile_id.as_deref(), Some("default"));
+        // 备份保留原文，config.json 只剩新键
+        let backup = path.with_extension("json.pre-cache-profiles.bak");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), legacy_body);
+        let json = read_json(&path);
+        assert!(json.get("outboundCacheSimulation").is_none());
+        assert_eq!(json["outboundCacheProfiles"][0]["id"], "default");
+
+        // 再次启动：读到新键，不再迁移，也不改 Key
+        let config: crate::model::config::Config = serde_json::from_value(json).unwrap();
+        keys.update(
+            plain.id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(None),
+        )
+        .unwrap();
+        let again = load_outbound_cache_profiles(
+            &path,
+            config.outbound_cache_profiles.clone(),
+            config.outbound_cache_simulation.as_ref(),
+            Some(&keys),
+        );
+        assert_eq!(again, loaded);
+        assert_eq!(keys.list()[0].cache_profile_id, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_load_profiles_disabled_legacy_keeps_keys_passthrough() {
+        let body =
+            r#"{"outboundCacheSimulation": {"enabled": false, "zeroCacheOnNonStream": true}}"#;
+        let (dir, path) = temp_config(body);
+        let keys = crate::model::api_key::ApiKeyManager::load(dir.join("api_keys.json")).unwrap();
+        keys.create("k".into(), None, None, None, None, None, None)
+            .unwrap();
+        let config: crate::model::config::Config = serde_json::from_str(body).unwrap();
+        let loaded = load_outbound_cache_profiles(
+            &path,
+            None,
+            config.outbound_cache_simulation.as_ref(),
+            Some(&keys),
+        );
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded[0].zero_cache_on_non_stream);
+        assert_eq!(keys.list()[0].cache_profile_id, None);
+        assert!(read_json(&path).get("outboundCacheSimulation").is_none());
+
+        // 没有任何缓存配置的新部署：空列表，不写文件
+        let (dir2, path2) = temp_config(r#"{"port": 2}"#);
+        assert!(load_outbound_cache_profiles(&path2, None, None, Some(&keys)).is_empty());
+        assert_eq!(read_json(&path2), serde_json::json!({"port": 2}));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn test_load_profiles_drops_duplicates_from_hand_edited_config() {
+        let (dir, path) = temp_config("{}");
+        let a = profile("a", "A");
+        let dup = profile("b", "B");
+        let loaded = load_outbound_cache_profiles(&path, Some(vec![a.clone(), dup]), None, None);
+        assert_eq!(loaded, vec![a]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

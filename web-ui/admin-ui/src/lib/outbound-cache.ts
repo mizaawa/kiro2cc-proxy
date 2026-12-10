@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Harllan He. Licensed under MIT.
 // 出站缓存模拟表单逻辑（与后端 src/cache/outbound.rs 的校验规则保持一致）
-import type { OutboundCacheConfig, OutboundCacheRule } from '@/types/api'
+import type { CacheProfile, CacheProfileInput, OutboundCacheRule } from '@/types/api'
 
 /** 膨胀比例上限（%），与后端 MAX_INFLATION_PERCENT 一致 */
 export const MAX_INFLATION_PERCENT = 10000
@@ -8,6 +8,12 @@ export const MAX_INFLATION_PERCENT = 10000
 export const MAX_WEIGHT = 1000000
 /** 规则条数上限，与后端 MAX_RULES 一致 */
 export const MAX_RULES = 100
+/** 配置份数上限，与后端 MAX_PROFILES 一致 */
+export const MAX_PROFILES = 50
+/** 配置名称最大字符数，与后端 MAX_PROFILE_NAME_CHARS 一致 */
+export const MAX_PROFILE_NAME_CHARS = 32
+/** 保留名称（不区分大小写）：API Key 缓存策略里「透传」是固定选项 */
+const RESERVED_NAMES = ['透传', 'passthrough']
 
 /** 表单草稿：所有输入框均为原始字符串，保存时再转换 */
 export interface RuleDraft {
@@ -21,12 +27,25 @@ export interface RuleDraft {
 }
 
 export interface OutboundDraft {
+  name: string
+  zeroCacheOnNonStream: boolean
   inflationPercent: string
   rules: RuleDraft[]
 }
 
 /** 字段错误码，对应 i18n key `outboundCache.err.<code>` */
-export type FieldError = 'required' | 'int' | 'percentMax' | 'rangeOrder' | 'inflationMax' | 'weightMin' | 'weightMax'
+export type FieldError =
+  | 'required'
+  | 'int'
+  | 'percentMax'
+  | 'rangeOrder'
+  | 'inflationMax'
+  | 'weightMin'
+  | 'weightMax'
+  | 'nameRequired'
+  | 'nameTooLong'
+  | 'nameReserved'
+  | 'nameTaken'
 
 export interface RuleErrors {
   readPercent?: FieldError
@@ -36,6 +55,7 @@ export interface RuleErrors {
 }
 
 export interface DraftErrors {
+  name?: FieldError
   inflationPercent?: FieldError
   rules: RuleErrors[]
 }
@@ -81,8 +101,20 @@ export function validateWeight(raw: string): FieldError | undefined {
   return undefined
 }
 
-export function validateDraft(draft: OutboundDraft): DraftErrors {
+/** 校验配置名称；`takenNames` 为其他配置的名称（不含正在编辑的这份） */
+export function validateName(raw: string, takenNames: string[] = []): FieldError | undefined {
+  const name = raw.trim()
+  if (name === '') return 'nameRequired'
+  if ([...name].length > MAX_PROFILE_NAME_CHARS) return 'nameTooLong'
+  const lower = name.toLowerCase()
+  if (RESERVED_NAMES.includes(lower)) return 'nameReserved'
+  if (takenNames.some((n) => n.trim().toLowerCase() === lower)) return 'nameTaken'
+  return undefined
+}
+
+export function validateDraft(draft: OutboundDraft, takenNames: string[] = []): DraftErrors {
   return {
+    name: validateName(draft.name, takenNames),
     inflationPercent: validateInflation(draft.inflationPercent, false),
     rules: draft.rules.map((r) => ({
       readPercent: validatePercent(r.readPercent),
@@ -94,7 +126,7 @@ export function validateDraft(draft: OutboundDraft): DraftErrors {
 }
 
 export function hasErrors(errors: DraftErrors): boolean {
-  if (errors.inflationPercent) return true
+  if (errors.name || errors.inflationPercent) return true
   return errors.rules.some((r) => Object.values(r).some(Boolean))
 }
 
@@ -105,13 +137,10 @@ function normalizePercent(raw: string): string {
 }
 
 /** 草稿 → API 请求体（调用方须先确认无校验错误） */
-export function draftToConfig(
-  switches: Pick<OutboundCacheConfig, 'enabled' | 'zeroCacheOnNonStream'>,
-  draft: OutboundDraft
-): OutboundCacheConfig {
+export function draftToInput(draft: OutboundDraft): CacheProfileInput {
   return {
-    enabled: switches.enabled,
-    zeroCacheOnNonStream: switches.zeroCacheOnNonStream ?? false,
+    name: draft.name.trim(),
+    zeroCacheOnNonStream: draft.zeroCacheOnNonStream,
     inflationPercent: Number(draft.inflationPercent.trim()),
     rules: draft.rules.map<OutboundCacheRule>((r) => ({
       readPercent: normalizePercent(r.readPercent),
@@ -122,11 +151,13 @@ export function draftToConfig(
   }
 }
 
-/** API 响应 → 草稿 */
-export function configToDraft(config: OutboundCacheConfig, makeId: () => string): OutboundDraft {
+/** 已保存的配置 → 草稿 */
+export function profileToDraft(profile: CacheProfileInput, makeId: () => string): OutboundDraft {
   return {
-    inflationPercent: String(config.inflationPercent),
-    rules: config.rules.map((r) => ({
+    name: profile.name,
+    zeroCacheOnNonStream: profile.zeroCacheOnNonStream,
+    inflationPercent: String(profile.inflationPercent),
+    rules: profile.rules.map((r) => ({
       id: makeId(),
       readPercent: r.readPercent,
       writePercent: r.writePercent,
@@ -136,17 +167,71 @@ export function configToDraft(config: OutboundCacheConfig, makeId: () => string)
   }
 }
 
-/** 草稿与已保存配置是否一致（忽略即时开关与前端 id） */
-export function isDraftDirty(draft: OutboundDraft, saved: OutboundCacheConfig | undefined): boolean {
-  if (!saved) return false
+/** 新建配置的初始草稿：名称按「配置 N」顺延到第一个未占用的编号 */
+export function newProfileDraft(
+  existing: Pick<CacheProfile, 'name'>[],
+  makeId: () => string,
+  namePrefix: string
+): OutboundDraft {
+  const taken = new Set(existing.map((p) => p.name.trim().toLowerCase()))
+  let n = existing.length + 1
+  while (taken.has(`${namePrefix} ${n}`.toLowerCase())) n += 1
+  return {
+    name: `${namePrefix} ${n}`,
+    zeroCacheOnNonStream: false,
+    inflationPercent: '100',
+    rules: [defaultRuleDraft(makeId())],
+  }
+}
+
+/** 草稿与已保存配置是否一致（忽略前端 id）；`saved` 为 undefined 表示尚未保存的新配置 */
+export function isDraftDirty(draft: OutboundDraft, saved: CacheProfileInput | undefined): boolean {
+  if (!saved) return true
   if (hasErrors(validateDraft(draft))) return true
-  const next = draftToConfig(saved, draft)
-  return next.inflationPercent !== saved.inflationPercent || next.rules.length !== saved.rules.length ||
+  const next = draftToInput(draft)
+  return next.name !== saved.name || next.zeroCacheOnNonStream !== saved.zeroCacheOnNonStream ||
+    next.inflationPercent !== saved.inflationPercent || next.rules.length !== saved.rules.length ||
     next.rules.some((r, i) => {
       const other = saved.rules[i]
       return r.readPercent !== other.readPercent || r.writePercent !== other.writePercent ||
         r.inflationPercent !== other.inflationPercent || r.weight !== other.weight
     })
+}
+
+/** 缓存结构指纹：规则排序后比较，膨胀留空按配置膨胀折算（与后端 same_structure 一致） */
+function structureKey(input: CacheProfileInput): string {
+  const range = (v: string) => {
+    const [a, b = a] = v.split('-')
+    return `${Number(a)}-${Number(b)}`
+  }
+  const rules = input.rules
+    .map((r) => [range(r.readPercent), range(r.writePercent), r.inflationPercent ?? input.inflationPercent, r.weight].join('/'))
+    .sort()
+  return `${input.zeroCacheOnNonStream ? 1 : 0}|${rules.join(',')}`
+}
+
+/** 找出与草稿缓存结构完全相同的其他配置（草稿须无校验错误）；`selfId` 为正在编辑的配置 */
+export function findDuplicateStructure(
+  draft: OutboundDraft,
+  profiles: CacheProfile[],
+  selfId: string | undefined
+): CacheProfile | undefined {
+  const key = structureKey(draftToInput(draft))
+  return profiles.find((p) => p.id !== selfId && structureKey(p) === key)
+}
+
+/** 用于列表摘要：读取范围、写入范围的并集（如「读 30-90% · 写 60%」） */
+export function profileSummary(profile: CacheProfileInput): { read: string; write: string } {
+  const span = (values: string[]) => {
+    const nums = values.flatMap((v) => v.split('-').map(Number))
+    const lo = Math.min(...nums)
+    const hi = Math.max(...nums)
+    return lo === hi ? `${lo}` : `${lo}-${hi}`
+  }
+  return {
+    read: span(profile.rules.map((r) => r.readPercent)),
+    write: span(profile.rules.map((r) => r.writePercent)),
+  }
 }
 
 /**

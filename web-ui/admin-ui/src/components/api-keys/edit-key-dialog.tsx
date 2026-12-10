@@ -11,8 +11,9 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import type { ApiKeyItem, BalanceResponse, CredentialStatusItem } from '@/types/api'
+import type { ApiKeyItem, BalanceResponse, CacheProfile, CredentialStatusItem } from '@/types/api'
 import { CredentialMultiSelect } from '@/components/api-keys/credential-multi-select'
+import { CacheStrategyPicker } from '@/components/api-keys/cache-strategy-picker'
 import { localeTag } from '@/lib/locale'
 
 const quickDurationOptions = [
@@ -40,6 +41,9 @@ interface EditKeyDialogProps {
   setEditDurationUnit: (v: 'days' | 'hours') => void
   editBoundCredentialIds: number[]
   setEditBoundCredentialIds: (ids: number[]) => void
+  cacheProfiles: CacheProfile[] | undefined
+  editCacheProfileId: string | null
+  setEditCacheProfileId: (id: string | null) => void
   editSpendingLimit: number
   setEditSpendingLimit: (v: number) => void
   editLimitUnit: 'usd' | 'credits'
@@ -72,6 +76,9 @@ export function EditKeyDialog({
   setEditDurationUnit,
   editBoundCredentialIds,
   setEditBoundCredentialIds,
+  cacheProfiles,
+  editCacheProfileId,
+  setEditCacheProfileId,
   editSpendingLimit,
   setEditSpendingLimit,
   editLimitUnit,
@@ -223,6 +230,7 @@ export function EditKeyDialog({
               </div>
             </div>
           )}
+          <CacheStrategyPicker profiles={cacheProfiles} value={editCacheProfileId} onChange={setEditCacheProfileId} />
           {credentials && credentials.length > 0 && (
             <div>
               <label className="text-sm font-medium">{t('apiKeys.boundAccountsLabel')}</label>

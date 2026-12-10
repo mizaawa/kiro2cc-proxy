@@ -127,22 +127,6 @@ async fn main() {
             "会话 credits 汇总行已开启（showSessionCredits=true）：每次对话结束时在回复末尾展示 turn / session 消耗"
         );
     }
-    // 出站缓存模拟：配置不合法（如手改 config.json 把权重写成 0）时按关闭处理，避免改写出错误口径
-    {
-        let mut outbound = config.outbound_cache_simulation.clone();
-        if let Err(e) = outbound.validate() {
-            tracing::error!("出站缓存模拟配置无效，已按关闭处理: {}", e);
-            outbound.enabled = false;
-        }
-        if outbound.enabled {
-            tracing::info!(
-                "出站缓存模拟已开启（outboundCacheSimulation.enabled=true）：全局膨胀 {}%，{} 条规则；仅改写对客户端上报的缓存结构",
-                outbound.inflation_percent,
-                outbound.rules.len()
-            );
-        }
-        cache::outbound::set_outbound_cache_config(outbound);
-    }
     anthropic::set_write_chunking_max_lines(config.write_chunking_max_lines);
     anthropic::set_kiro_body_dump_enabled(config.dump_kiro_body);
     if config.dump_kiro_body {
@@ -332,6 +316,23 @@ async fn main() {
     } else {
         (None, None)
     };
+
+    // 出站缓存配置（每个 API Key 选用一份，未选用则透传）；旧版全局配置在此一次性迁移
+    {
+        let profiles = admin::load_outbound_cache_profiles(
+            std::path::Path::new(&config_path),
+            config.outbound_cache_profiles.clone(),
+            config.outbound_cache_simulation.as_ref(),
+            api_key_manager.as_deref(),
+        );
+        if !profiles.is_empty() {
+            tracing::info!(
+                "出站缓存配置 {} 份；仅改写选用了配置的 API Key 对客户端上报的缓存结构",
+                profiles.len()
+            );
+        }
+        cache::outbound::set_outbound_cache_profiles(profiles);
+    }
 
     // 启动 prompt cache 指纹追踪器（生产模式自动启动 30s 周期 evict 后台任务）
     let fingerprint_tracker = cache::fingerprint::FingerprintTracker::new(config.cache_simulation);

@@ -36,7 +36,7 @@ pub mod types;
 mod ui_preferences_handler;
 mod zip;
 
-pub use handlers::remove_legacy_max_rpm_key;
+pub use handlers::{load_outbound_cache_profiles, remove_legacy_max_rpm_key};
 pub use middleware::AdminState;
 pub use router::create_admin_router;
 pub use service::AdminService;

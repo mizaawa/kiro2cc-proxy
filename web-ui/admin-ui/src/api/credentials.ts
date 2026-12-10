@@ -28,7 +28,9 @@ import type {
   DailySummary,
   CredentialDaySummary,
   CredentialRangeSummary,
-  OutboundCacheConfig,
+  CacheProfile,
+  CacheProfileInput,
+  CacheProfileListResponse,
   CredentialUsageSummary,
   ThrottleLogsResponse,
   FailureLogsResponse,
@@ -219,15 +221,27 @@ export async function setShowSessionCredits(enabled: boolean): Promise<{ success
   return data
 }
 
-// 获取出站缓存模拟配置
-export async function getOutboundCache(): Promise<OutboundCacheConfig> {
-  const { data } = await api.get<OutboundCacheConfig>('/config/outbound-cache')
+// 列出缓存配置（含每份被多少个 API Key 选用）
+export async function getCacheProfiles(): Promise<CacheProfile[]> {
+  const { data } = await api.get<CacheProfileListResponse>('/cache-profiles')
+  return data.profiles
+}
+
+// 新建缓存配置
+export async function createCacheProfile(input: CacheProfileInput): Promise<CacheProfile> {
+  const { data } = await api.post<CacheProfile>('/cache-profiles', input)
   return data
 }
 
-// 整体替换出站缓存模拟配置
-export async function setOutboundCache(config: OutboundCacheConfig): Promise<{ success: boolean; message: string }> {
-  const { data } = await api.put<{ success: boolean; message: string }>('/config/outbound-cache', config)
+// 修改缓存配置
+export async function updateCacheProfile(id: string, input: CacheProfileInput): Promise<CacheProfile> {
+  const { data } = await api.put<CacheProfile>(`/cache-profiles/${encodeURIComponent(id)}`, input)
+  return data
+}
+
+// 删除缓存配置（选用它的 API Key 改回透传）
+export async function deleteCacheProfile(id: string): Promise<{ success: boolean; message: string }> {
+  const { data } = await api.delete<{ success: boolean; message: string }>(`/cache-profiles/${encodeURIComponent(id)}`)
   return data
 }
 

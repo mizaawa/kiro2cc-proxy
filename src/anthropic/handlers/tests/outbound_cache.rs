@@ -170,9 +170,35 @@ pub(crate) mod tests {
             assert_eq!(u["cache_read_input_tokens"], 18_000, "{name}: {u}");
             assert_eq!(u["cache_creation_input_tokens"], 1_940, "{name}: {u}");
             assert_eq!(u["input_tokens"], 60, "{name}: {u}");
-            assert_eq!(u["cache_creation"]["ephemeral_5m_input_tokens"], 1_940);
-            assert_eq!(u["cache_creation"]["ephemeral_1h_input_tokens"], 0);
+            assert_eq!(u["cache_creation"]["ephemeral_5m_input_tokens"], 0);
+            assert_eq!(u["cache_creation"]["ephemeral_1h_input_tokens"], 1_940);
         }
+    }
+
+    /// 透传 Key 不受模拟影响：上游真实写入沿用原有的 5m 口径，不被改成 1h
+    #[tokio::test]
+    async fn passthrough_keeps_upstream_write_tier() {
+        let ctx = StreamContext::new_with_thinking("claude-opus-5-5", 20_000, false)
+            .with_prefix_estimated_tokens(19_800)
+            .with_outbound_cache_policy(OutboundCachePolicy::Passthrough);
+        let mut body = encode_frame(
+            "assistantResponseEvent",
+            &serde_json::json!({"content":"hello world"}),
+        );
+        body.extend(encode_frame(
+            "meteringEvent",
+            &serde_json::json!({"unit":"credit", "unitPlural":"credits", "usage":0.42,
+           "cacheReadInputTokens":19_000, "cacheCreationInputTokens":1_000}),
+        ));
+        let events = collect_pipeline(ctx, body).await;
+        let u = usage_of(&events, "message_delta");
+        assert_eq!(u["cache_read_input_tokens"], 19_000, "{u}");
+        assert_eq!(u["cache_creation_input_tokens"], 1_000, "{u}");
+        assert_eq!(
+            u["cache_creation"]["ephemeral_5m_input_tokens"], 1_000,
+            "{u}"
+        );
+        assert_eq!(u["cache_creation"]["ephemeral_1h_input_tokens"], 0, "{u}");
     }
 
     #[tokio::test]

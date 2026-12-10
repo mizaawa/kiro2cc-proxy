@@ -54,6 +54,10 @@ pub async fn create_api_key(
         let error = AdminErrorResponse::internal_error("API Key 管理未启用");
         return (StatusCode::SERVICE_UNAVAILABLE, Json(error)).into_response();
     };
+    let cache_profile_id = match normalize_cache_profile_id(payload.cache_profile_id) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
 
     match manager.create(
         payload.name,
@@ -62,6 +66,7 @@ pub async fn create_api_key(
         payload.limit_unit,
         payload.duration_days,
         payload.bound_credential_ids,
+        cache_profile_id,
     ) {
         Ok(api_key) => (StatusCode::CREATED, Json(api_key)).into_response(),
         Err(e) => {
@@ -82,6 +87,13 @@ pub async fn update_api_key(
         let error = AdminErrorResponse::internal_error("API Key 管理未启用");
         return (StatusCode::SERVICE_UNAVAILABLE, Json(error)).into_response();
     };
+    let cache_profile_id = match payload.cache_profile_id {
+        Some(choice) => match normalize_cache_profile_id(choice) {
+            Ok(id) => Some(id),
+            Err(resp) => return resp,
+        },
+        None => None,
+    };
 
     match manager.update(
         id,
@@ -92,6 +104,7 @@ pub async fn update_api_key(
         payload.limit_unit,
         payload.duration_days,
         payload.bound_credential_ids,
+        cache_profile_id,
     ) {
         Ok(Some(api_key)) => Json(api_key).into_response(),
         Ok(None) => {
@@ -102,6 +115,24 @@ pub async fn update_api_key(
             let error = AdminErrorResponse::internal_error(e.to_string());
             (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response()
         }
+    }
+}
+
+/// 校验 API Key 选用的缓存配置：空字符串视为透传，非空须是已存在的配置
+#[allow(clippy::result_large_err)]
+fn normalize_cache_profile_id(id: Option<String>) -> Result<Option<String>, Response> {
+    let Some(id) = id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if crate::cache::outbound::outbound_cache_profiles()
+        .iter()
+        .any(|p| p.id == id)
+    {
+        Ok(Some(id))
+    } else {
+        let error =
+            AdminErrorResponse::invalid_request(format!("缓存配置 {id} 不存在，请刷新后重新选择"));
+        Err((StatusCode::BAD_REQUEST, Json(error)).into_response())
     }
 }
 
@@ -1183,5 +1214,247 @@ mod tests {
             2,
             "表头 + 匹配的 1 条"
         );
+    }
+
+    // ============ 缓存配置（cache-profiles）与 API Key 缓存策略 ============
+
+    /// 运行时配置列表是进程级单例，相关用例串行执行
+    static PROFILE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn body_json(response: Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn profile_body(name: &str, read: &str) -> serde_json::Value {
+        serde_json::json!({
+            "name": name,
+            "zeroCacheOnNonStream": false,
+            "inflationPercent": 100,
+            "rules": [{"readPercent": read, "writePercent": "60", "inflationPercent": null, "weight": 1}]
+        })
+    }
+
+    async fn create_profile(state: &AdminState, body: serde_json::Value) -> Response {
+        use crate::admin::handlers::create_cache_profile;
+        create_cache_profile(
+            State(state.clone()),
+            Ok(Json(serde_json::from_value(body).unwrap())),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn test_cache_profile_crud_and_key_strategy() {
+        use crate::admin::handlers::{
+            delete_cache_profile, list_cache_profiles, update_cache_profile,
+        };
+        use crate::admin::types::{CreateApiKeyRequest, UpdateApiKeyRequest};
+        let _lock = PROFILE_TEST_LOCK.lock().await;
+        crate::cache::outbound::set_outbound_cache_profiles(Vec::new());
+
+        let dir = TempDirGuard::new();
+        std::fs::write(dir.0.join("config.json"), r#"{"port": 1}"#).unwrap();
+        let manager = Arc::new(
+            crate::model::api_key::ApiKeyManager::load(dir.0.join("api_keys.json")).unwrap(),
+        );
+        let state = empty_admin_state()
+            .with_api_key_manager(manager.clone())
+            .with_config_path(dir.0.join("config.json"));
+
+        // 新建两份不同的配置
+        let a = create_profile(&state, profile_body(" 稳定命中 ", "90")).await;
+        assert_eq!(a.status(), StatusCode::CREATED);
+        let a = body_json(a).await;
+        let a_id = a["id"].as_str().unwrap().to_string();
+        assert_eq!(a["name"], "稳定命中");
+        assert_eq!(a["keyCount"], 0);
+        let b = body_json(create_profile(&state, profile_body("低命中", "30")).await).await;
+        let b_id = b["id"].as_str().unwrap().to_string();
+        assert_ne!(a_id, b_id);
+
+        // 重复名称（大小写 / 空白不同也算）、重复结构、保留名称、非法规则都拒绝
+        for (body, needle) in [
+            (profile_body("稳定命中", "10"), "名称"),
+            (profile_body("另一个", "90"), "结构"),
+            (profile_body("透传", "11"), "保留"),
+            (
+                serde_json::json!({"name": "坏权重", "rules": [{"readPercent": "12", "writePercent": "60", "weight": 0}]}),
+                "权重",
+            ),
+        ] {
+            let resp = create_profile(&state, body).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let msg = body_json(resp).await["error"]["message"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert!(msg.contains(needle), "{msg}");
+        }
+
+        // 越界百分比在 JSON 解析阶段被拒（走真实的 Json 提取器与 JsonRejection 分支）
+        {
+            use axum::extract::FromRequest;
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    profile_body("越界", "120").to_string(),
+                ))
+                .unwrap();
+            let payload = Json::from_request(req, &()).await;
+            assert!(payload.is_err());
+            let resp =
+                crate::admin::handlers::create_cache_profile(State(state.clone()), payload).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let msg = body_json(resp).await["error"]["message"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert!(
+                msg.contains("缓存配置格式错误") && msg.contains("120"),
+                "{msg}"
+            );
+        }
+
+        // 新建 Key：缺省透传；选用存在的配置；选用不存在的配置被拒
+        let create = |name: &str, profile: Option<&str>| CreateApiKeyRequest {
+            name: name.to_string(),
+            expires_at: None,
+            spending_limit: None,
+            limit_unit: None,
+            duration_days: None,
+            bound_credential_ids: None,
+            cache_profile_id: profile.map(str::to_string),
+        };
+        let k1 = body_json(
+            create_api_key(State(state.clone()), Json(create("k1", None)))
+                .await
+                .into_response(),
+        )
+        .await;
+        assert!(k1.get("cacheProfileId").is_none());
+        let k2 = create_api_key(State(state.clone()), Json(create("k2", Some(&a_id))))
+            .await
+            .into_response();
+        assert_eq!(k2.status(), StatusCode::CREATED);
+        let k2 = body_json(k2).await;
+        assert_eq!(k2["cacheProfileId"], a_id.as_str());
+        let bad = create_api_key(State(state.clone()), Json(create("k3", Some("cp-missing"))))
+            .await
+            .into_response();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+        // 编辑 Key：切到 b；null 改回透传；缺失字段不改
+        let k1_id = k1["id"].as_u64().unwrap() as u32;
+        let update =
+            |v: serde_json::Value| -> UpdateApiKeyRequest { serde_json::from_value(v).unwrap() };
+        let r = body_json(
+            update_api_key(
+                State(state.clone()),
+                Path(k1_id),
+                Json(update(serde_json::json!({"cacheProfileId": b_id}))),
+            )
+            .await
+            .into_response(),
+        )
+        .await;
+        assert_eq!(r["cacheProfileId"], b_id.as_str());
+        let r = body_json(
+            update_api_key(
+                State(state.clone()),
+                Path(k1_id),
+                Json(update(serde_json::json!({"name": "k1x"}))),
+            )
+            .await
+            .into_response(),
+        )
+        .await;
+        assert_eq!(r["cacheProfileId"], b_id.as_str());
+
+        // 列表带 keyCount
+        let list = body_json(
+            list_cache_profiles(State(state.clone()))
+                .await
+                .into_response(),
+        )
+        .await;
+        let counts: Vec<_> = list["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                (
+                    p["name"].as_str().unwrap().to_string(),
+                    p["keyCount"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            counts,
+            vec![("稳定命中".to_string(), 1), ("低命中".to_string(), 1)]
+        );
+
+        // 修改 a：不能改成与 b 相同的结构；改名并改结构成功，ID 不变
+        let same_as_b = update_cache_profile(
+            State(state.clone()),
+            Path(a_id.clone()),
+            Ok(Json(
+                serde_json::from_value(profile_body("稳定命中", "30")).unwrap(),
+            )),
+        )
+        .await;
+        assert_eq!(same_as_b.status(), StatusCode::BAD_REQUEST);
+        let renamed = update_cache_profile(
+            State(state.clone()),
+            Path(a_id.clone()),
+            Ok(Json(
+                serde_json::from_value(profile_body("高命中", "95")).unwrap(),
+            )),
+        )
+        .await;
+        assert_eq!(renamed.status(), StatusCode::OK);
+        let renamed = body_json(renamed).await;
+        assert_eq!(
+            (renamed["id"].as_str(), renamed["keyCount"].as_u64()),
+            (Some(a_id.as_str()), Some(1))
+        );
+        let missing = update_cache_profile(
+            State(state.clone()),
+            Path("cp-missing".into()),
+            Ok(Json(
+                serde_json::from_value(profile_body("x", "1")).unwrap(),
+            )),
+        )
+        .await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        // 落盘：config.json 保存了两份配置
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.0.join("config.json")).unwrap())
+                .unwrap();
+        assert_eq!(json["port"], 1);
+        assert_eq!(json["outboundCacheProfiles"].as_array().unwrap().len(), 2);
+        assert_eq!(json["outboundCacheProfiles"][0]["name"], "高命中");
+
+        // 删除 a：选用它的 Key 改回透传，请求策略立即变为透传
+        let del = delete_cache_profile(State(state.clone()), Path(a_id.clone())).await;
+        assert_eq!(del.status(), StatusCode::OK);
+        let k2_id = k2["id"].as_u64().unwrap() as u32;
+        let k2_now = manager.list().into_iter().find(|k| k.id == k2_id).unwrap();
+        assert_eq!(k2_now.cache_profile_id, None);
+        assert_eq!(
+            crate::cache::outbound::outbound_policy_for_request(Some(&a_id), true),
+            crate::cache::outbound::OutboundCachePolicy::Passthrough
+        );
+        assert_eq!(
+            delete_cache_profile(State(state.clone()), Path(a_id))
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        crate::cache::outbound::set_outbound_cache_profiles(Vec::new());
     }
 }

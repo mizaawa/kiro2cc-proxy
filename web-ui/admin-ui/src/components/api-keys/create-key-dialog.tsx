@@ -11,8 +11,9 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import type { BalanceResponse, CredentialStatusItem } from '@/types/api'
+import type { BalanceResponse, CacheProfile, CredentialStatusItem } from '@/types/api'
 import { CredentialMultiSelect } from '@/components/api-keys/credential-multi-select'
+import { CacheStrategyPicker } from '@/components/api-keys/cache-strategy-picker'
 
 const quickDurationOptions = [
   { value: 1, unit: 'hours' as const },
@@ -44,6 +45,9 @@ interface CreateKeyDialogProps {
   setNewUnlimited: (v: boolean) => void
   newBoundCredentialIds: number[]
   setNewBoundCredentialIds: (ids: number[]) => void
+  cacheProfiles: CacheProfile[] | undefined
+  newCacheProfileId: string | null
+  setNewCacheProfileId: (id: string | null) => void
   credentials: CredentialStatusItem[] | undefined
   credentialBalanceMap: Map<number, BalanceResponse>
   createCredDropdownRef: React.RefObject<HTMLDivElement>
@@ -76,6 +80,9 @@ export function CreateKeyDialog({
   setNewUnlimited,
   newBoundCredentialIds,
   setNewBoundCredentialIds,
+  cacheProfiles,
+  newCacheProfileId,
+  setNewCacheProfileId,
   credentials,
   credentialBalanceMap,
   createCredDropdownRef,
@@ -233,6 +240,7 @@ export function CreateKeyDialog({
               </div>
             </div>
           )}
+          <CacheStrategyPicker profiles={cacheProfiles} value={newCacheProfileId} onChange={setNewCacheProfileId} />
           {credentials && credentials.length > 0 && (
             <div>
               <label className="text-sm font-medium">{t('apiKeys.boundAccountsLabel')}</label>

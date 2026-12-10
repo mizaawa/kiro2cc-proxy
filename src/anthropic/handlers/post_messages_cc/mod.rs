@@ -52,7 +52,13 @@ pub async fn post_messages_cc(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let outbound_policy = crate::cache::outbound::outbound_policy_for_request(payload.stream);
+    // 出站缓存策略按 API Key 选用的配置在请求入口确定，之后热改配置不影响本请求
+    let outbound_policy = crate::cache::outbound::outbound_policy_for_request(
+        identity
+            .as_ref()
+            .and_then(|ext| ext.0.cache_profile_id.as_deref()),
+        payload.stream,
+    );
     apply_explicit_session_header(&mut payload, &headers);
 
     // 拦截 Claude Code 输入建议请求（Suggestion Mode）：不转发 Kiro，直接返回空响应。

@@ -674,13 +674,14 @@ mod tests {
             Some(scale(528))
         );
         assert_eq!(usage["input_tokens"].as_i64(), Some(scale(1_552)));
+        // 模拟写入全部按 1h TTL 上报
         assert_eq!(
             usage["cache_creation"]["ephemeral_5m_input_tokens"].as_i64(),
-            Some(scale(528))
+            Some(0)
         );
         assert_eq!(
             usage["cache_creation"]["ephemeral_1h_input_tokens"].as_i64(),
-            Some(0)
+            Some(scale(528))
         );
 
         // 本站点统计不受影响：落库仍是原始 8000 / 0

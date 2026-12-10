@@ -10,7 +10,7 @@ import { ApiKeyRow, type KeyStatus } from '@/components/api-key-row'
 import { ApiKeyPanelFoot } from '@/components/api-key-panel-foot'
 import { Button } from '@/components/ui/button'
 import { useQueryClient } from '@tanstack/react-query'
-import { useApiKeys, useCreateApiKey, useUpdateApiKey, useDeleteApiKey, useAllUsage, useResetKeyUsage, useRpm, useCredentials, useCredentialBalances, useDailyUsage } from '@/hooks/use-credentials'
+import { useApiKeys, useCreateApiKey, useUpdateApiKey, useDeleteApiKey, useAllUsage, useResetKeyUsage, useRpm, useCredentials, useCredentialBalances, useDailyUsage, useCacheProfiles } from '@/hooks/use-credentials'
 import { CreateKeyDialog } from '@/components/api-keys/create-key-dialog'
 import { EditKeyDialog } from '@/components/api-keys/edit-key-dialog'
 import { PurgeDialog } from '@/components/api-keys/purge-dialog'
@@ -45,6 +45,8 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
   /** 是否选择"无限额度"，默认开启（不限制消费额度） */
   const [newUnlimited, setNewUnlimited] = useState(true)
   const [newBoundCredentialIds, setNewBoundCredentialIds] = useState<number[]>([])
+  /** 缓存策略：null = 透传（新建默认） */
+  const [newCacheProfileId, setNewCacheProfileId] = useState<string | null>(null)
   const [editName, setEditName] = useState('')
   const [editMode, setEditMode] = useState<'date' | 'quota'>('date')
   const [editDuration, setEditDuration] = useState<number | null | string>(1)
@@ -53,6 +55,7 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
   const [editExpiryDirty, setEditExpiryDirty] = useState(false)
   const [editDurationUnit, setEditDurationUnit] = useState<'days' | 'hours'>('days')
   const [editBoundCredentialIds, setEditBoundCredentialIds] = useState<number[]>([])
+  const [editCacheProfileId, setEditCacheProfileId] = useState<string | null>(null)
   const [editSpendingLimit, setEditSpendingLimit] = useState(50)
   const [editLimitUnit, setEditLimitUnit] = useState<'usd' | 'credits'>('usd')
   const [copiedId, setCopiedId] = useState<number | null>(null)
@@ -85,6 +88,7 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
   }
 
   const { data: credentials } = useCredentials()
+  const { data: cacheProfiles } = useCacheProfiles()
   const { data: apiKeys, isLoading, refetch: refetchKeys } = useApiKeys()
   const { data: usageData, dataUpdatedAt, refetch: refetchUsage } = useAllUsage()
   const { data: rpmData } = useRpm()
@@ -203,6 +207,7 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
             : {}
           : { spendingLimit: newUnlimited ? null : newSpendingLimit, limitUnit: newLimitUnit }),
         boundCredentialIds: newBoundCredentialIds.length > 0 ? newBoundCredentialIds : null,
+        cacheProfileId: newCacheProfileId,
       },
       {
         onSuccess: () => {
@@ -216,6 +221,7 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
           setNewLimitUnit('usd')
           setNewUnlimited(true)
           setNewBoundCredentialIds([])
+          setNewCacheProfileId(null)
         },
         onError: (err) => toast.error(t('apiKeys.toastCreateFailed', { message: extractErrorMessage(err) })),
       }
@@ -247,6 +253,11 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
       data.durationDays = null // 清除懒激活
     }
     data.boundCredentialIds = editBoundCredentialIds.length > 0 ? editBoundCredentialIds : null
+    // 选了已删除的配置（后端已按透传处理）或改了选项时才提交，避免把 Key 意外改回透传
+    const currentProfile = editingKey.cacheProfileId ?? null
+    const profileGone = currentProfile != null && !!cacheProfiles && !cacheProfiles.some((p) => p.id === currentProfile)
+    const nextProfile = profileGone && editCacheProfileId === currentProfile ? null : editCacheProfileId
+    if (nextProfile !== currentProfile) data.cacheProfileId = nextProfile
     updateKey(
       { id: editingKey.id, data },
       {
@@ -300,6 +311,7 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
       }
     }
     setEditBoundCredentialIds(key.boundCredentialIds ?? [])
+    setEditCacheProfileId(key.cacheProfileId ?? null)
   }
 
   const formatDate = (dateStr: string) => {
@@ -765,6 +777,9 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
         setNewUnlimited={setNewUnlimited}
         newBoundCredentialIds={newBoundCredentialIds}
         setNewBoundCredentialIds={setNewBoundCredentialIds}
+        cacheProfiles={cacheProfiles}
+        newCacheProfileId={newCacheProfileId}
+        setNewCacheProfileId={setNewCacheProfileId}
         credentials={credentials?.credentials}
         credentialBalanceMap={credentialBalanceMap}
         createCredDropdownRef={createCredDropdownRef}
@@ -792,6 +807,9 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
         setEditDurationUnit={setEditDurationUnit}
         editBoundCredentialIds={editBoundCredentialIds}
         setEditBoundCredentialIds={setEditBoundCredentialIds}
+        cacheProfiles={cacheProfiles}
+        editCacheProfileId={editCacheProfileId}
+        setEditCacheProfileId={setEditCacheProfileId}
         editSpendingLimit={editSpendingLimit}
         setEditSpendingLimit={setEditSpendingLimit}
         editLimitUnit={editLimitUnit}

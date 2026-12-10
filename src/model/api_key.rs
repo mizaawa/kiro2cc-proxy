@@ -42,6 +42,10 @@ pub struct ApiKey {
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bound_credential_ids: Option<Vec<u64>>,
+    /// 缓存策略：选用的出站缓存配置 ID，None 表示透传（原样上报缓存统计）
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_profile_id: Option<String>,
 }
 
 fn default_enabled() -> bool {
@@ -63,6 +67,7 @@ impl ApiKey {
         limit_unit: String,
         duration_days: Option<f64>,
         bound_credential_ids: Option<Vec<u64>>,
+        cache_profile_id: Option<String>,
     ) -> Self {
         Self {
             id,
@@ -76,6 +81,7 @@ impl ApiKey {
             duration_days,
             activated_at: None,
             bound_credential_ids,
+            cache_profile_id,
         }
     }
 
@@ -124,6 +130,7 @@ pub enum ApiKeyAuthResult {
         spending_limit: Option<f64>,
         limit_unit: String,
         bound_credential_ids: Option<Vec<u64>>,
+        cache_profile_id: Option<String>,
     },
     /// Key 已被禁用
     Disabled,
@@ -289,6 +296,7 @@ impl ApiKeyManager {
                         spending_limit: api_key.spending_limit,
                         limit_unit: api_key.limit_unit.clone(),
                         bound_credential_ids: api_key.bound_credential_ids.clone(),
+                        cache_profile_id: api_key.cache_profile_id.clone(),
                     }
                 }
             }
@@ -307,6 +315,7 @@ impl ApiKeyManager {
                 spending_limit: api_key.spending_limit,
                 limit_unit: api_key.limit_unit.clone(),
                 bound_credential_ids: api_key.bound_credential_ids.clone(),
+                cache_profile_id: api_key.cache_profile_id.clone(),
             },
             None => ApiKeyAuthResult::NotFound,
         }
@@ -326,6 +335,7 @@ impl ApiKeyManager {
         limit_unit: Option<String>,
         duration_days: Option<f64>,
         bound_credential_ids: Option<Vec<u64>>,
+        cache_profile_id: Option<String>,
     ) -> anyhow::Result<ApiKey> {
         // 先分配 id 再取写锁：allocate_new_id 内含 fsync 磁盘写，不应持写锁跨越
         let next_id = self.allocate_new_id();
@@ -337,13 +347,15 @@ impl ApiKeyManager {
             limit_unit.unwrap_or_else(default_limit_unit),
             duration_days,
             bound_credential_ids,
+            cache_profile_id,
         );
         self.keys.write().push(api_key.clone());
         self.save()?;
         Ok(api_key)
     }
 
-    /// 更新 key（name, enabled, expires_at, spending_limit, limit_unit, duration_days）
+    /// 更新 key（name, enabled, expires_at, spending_limit, limit_unit, duration_days,
+    /// bound_credential_ids, cache_profile_id）
     #[allow(clippy::too_many_arguments)]
     pub fn update(
         &self,
@@ -355,6 +367,7 @@ impl ApiKeyManager {
         limit_unit: Option<String>,
         duration_days: Option<Option<f64>>,
         bound_credential_ids: Option<Option<Vec<u64>>>,
+        cache_profile_id: Option<Option<String>>,
     ) -> anyhow::Result<Option<ApiKey>> {
         let mut keys = self.keys.write();
         let Some(api_key) = keys.iter_mut().find(|k| k.id == id) else {
@@ -418,6 +431,9 @@ impl ApiKeyManager {
         if let Some(ids) = bound_credential_ids {
             api_key.bound_credential_ids = ids;
         }
+        if let Some(profile) = cache_profile_id {
+            api_key.cache_profile_id = profile;
+        }
         let updated = api_key.clone();
         drop(keys);
         self.save()?;
@@ -450,7 +466,34 @@ impl ApiKeyManager {
         }
         Ok(())
     }
-    // APPEND_MARKER2
+
+    /// 删除缓存配置后调用：把选用该配置的 key 改回透传，返回受影响的 key 数
+    pub fn clear_cache_profile(&self, profile_id: &str) -> anyhow::Result<usize> {
+        self.set_cache_profile_where(|k| k.cache_profile_id.as_deref() == Some(profile_id), None)
+    }
+
+    /// 旧版全局缓存模拟迁移：给所有尚未选用配置的 key 选用 `profile_id`，返回受影响的 key 数
+    pub fn assign_cache_profile_to_unset(&self, profile_id: &str) -> anyhow::Result<usize> {
+        self.set_cache_profile_where(|k| k.cache_profile_id.is_none(), Some(profile_id))
+    }
+
+    fn set_cache_profile_where(
+        &self,
+        matches: impl Fn(&ApiKey) -> bool,
+        profile_id: Option<&str>,
+    ) -> anyhow::Result<usize> {
+        let mut keys = self.keys.write();
+        let mut changed = 0;
+        for key in keys.iter_mut().filter(|k| matches(k)) {
+            key.cache_profile_id = profile_id.map(str::to_string);
+            changed += 1;
+        }
+        drop(keys);
+        if changed > 0 {
+            self.save()?;
+        }
+        Ok(changed)
+    }
 }
 
 #[cfg(test)]
@@ -484,7 +527,7 @@ mod tests {
     }
 
     fn create_key(mgr: &ApiKeyManager, name: &str) -> ApiKey {
-        mgr.create(name.to_string(), None, None, None, None, None)
+        mgr.create(name.to_string(), None, None, None, None, None, None)
             .unwrap()
     }
 
@@ -575,7 +618,17 @@ mod tests {
 
         let before = Utc::now();
         let updated = mgr
-            .update(key.id, None, None, None, None, None, Some(Some(7.0)), None)
+            .update(
+                key.id,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(Some(7.0)),
+                None,
+                None,
+            )
             .unwrap()
             .unwrap();
         let after = Utc::now();
@@ -596,13 +649,33 @@ mod tests {
         let key = create_key(&mgr, "k1");
         // 先禁用
         let disabled = mgr
-            .update(key.id, None, Some(false), None, None, None, None, None)
+            .update(
+                key.id,
+                None,
+                Some(false),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
             .unwrap()
             .unwrap();
         assert!(disabled.activated_at.is_none());
 
         let updated = mgr
-            .update(key.id, None, None, None, None, None, Some(Some(7.0)), None)
+            .update(
+                key.id,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(Some(7.0)),
+                None,
+                None,
+            )
             .unwrap()
             .unwrap();
 
@@ -622,12 +695,22 @@ mod tests {
         let dir = TempDirGuard::new();
         let mgr = ApiKeyManager::load(dir.keys_path()).unwrap();
         let key = mgr
-            .create("k1".to_string(), None, None, None, Some(3.0), None)
+            .create("k1".to_string(), None, None, None, Some(3.0), None, None)
             .unwrap();
         assert!(key.activated_at.is_none());
 
         let updated = mgr
-            .update(key.id, None, None, None, None, None, Some(Some(7.0)), None)
+            .update(
+                key.id,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(Some(7.0)),
+                None,
+                None,
+            )
             .unwrap()
             .unwrap();
         assert!(
@@ -636,5 +719,89 @@ mod tests {
         );
         assert!(updated.expires_at.is_none());
         assert_eq!(updated.duration_days, Some(7.0));
+    }
+
+    /// 新建 key 默认透传；选用、清除与迁移都落盘，且旧版 api_keys.json（无该字段）可读
+    #[test]
+    fn test_cache_profile_default_update_clear_and_migrate() {
+        let dir = TempDirGuard::new();
+        let mgr = ApiKeyManager::load(dir.keys_path()).unwrap();
+        let a = create_key(&mgr, "a");
+        assert_eq!(a.cache_profile_id, None);
+        let json = serde_json::to_value(&a).unwrap();
+        assert!(json.get("cacheProfileId").is_none(), "透传不写字段: {json}");
+
+        let b = mgr
+            .create(
+                "b".into(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("cp-1".into()),
+            )
+            .unwrap();
+        assert_eq!(b.cache_profile_id.as_deref(), Some("cp-1"));
+        let c = create_key(&mgr, "c");
+        let updated = mgr
+            .update(
+                c.id,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(Some("cp-2".into())),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.cache_profile_id.as_deref(), Some("cp-2"));
+        // 字段缺失 = 不修改
+        let same = mgr
+            .update(
+                c.id,
+                Some("c2".into()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(same.cache_profile_id.as_deref(), Some("cp-2"));
+
+        assert!(matches!(
+            mgr.authenticate(&b.key),
+            ApiKeyAuthResult::Valid { cache_profile_id: Some(ref id), .. } if id == "cp-1"
+        ));
+
+        assert_eq!(mgr.clear_cache_profile("cp-2").unwrap(), 1);
+        assert_eq!(mgr.assign_cache_profile_to_unset("default").unwrap(), 2);
+        let reloaded = ApiKeyManager::load(dir.keys_path()).unwrap();
+        let ids: Vec<_> = reloaded
+            .list()
+            .into_iter()
+            .map(|k| (k.name, k.cache_profile_id))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                ("a".to_string(), Some("default".to_string())),
+                ("b".to_string(), Some("cp-1".to_string())),
+                ("c2".to_string(), Some("default".to_string())),
+            ]
+        );
+
+        let legacy: ApiKey = serde_json::from_str(
+            r#"{"id":9,"key":"sk-x","name":"old","createdAt":"2026-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.cache_profile_id, None);
     }
 }

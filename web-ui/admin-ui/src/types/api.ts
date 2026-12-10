@@ -208,6 +208,8 @@ export interface ApiKeyItem {
   durationDays: number | null
   activatedAt: string | null
   boundCredentialIds?: number[]
+  /** 缓存策略：选用的缓存配置 ID；缺省为透传 */
+  cacheProfileId?: string
 }
 
 export interface CreateApiKeyRequest {
@@ -217,6 +219,7 @@ export interface CreateApiKeyRequest {
   limitUnit?: 'usd' | 'credits'
   durationDays?: number | null
   boundCredentialIds?: number[] | null
+  cacheProfileId?: string | null
 }
 
 export interface UpdateApiKeyRequest {
@@ -227,6 +230,8 @@ export interface UpdateApiKeyRequest {
   limitUnit?: 'usd' | 'credits'
   durationDays?: number | null
   boundCredentialIds?: number[] | null
+  /** 缺失 = 不修改，null = 改为透传 */
+  cacheProfileId?: string | null
 }
 
 // API Key 用量汇总
@@ -545,10 +550,21 @@ export interface OutboundCacheRule {
   weight: number
 }
 
-/** 出站缓存模拟配置（GET/PUT /config/outbound-cache） */
-export interface OutboundCacheConfig {
-  enabled: boolean
+/** 缓存配置的可编辑内容（POST /cache-profiles、PUT /cache-profiles/{id} 请求体） */
+export interface CacheProfileInput {
+  name: string
   zeroCacheOnNonStream: boolean
   inflationPercent: number
   rules: OutboundCacheRule[]
+}
+
+/** 已保存的缓存配置（GET /cache-profiles 列表项） */
+export interface CacheProfile extends CacheProfileInput {
+  id: string
+  /** 选用该配置的 API Key 数 */
+  keyCount: number
+}
+
+export interface CacheProfileListResponse {
+  profiles: CacheProfile[]
 }

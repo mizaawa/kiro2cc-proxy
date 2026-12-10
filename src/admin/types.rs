@@ -804,6 +804,9 @@ pub struct CreateApiKeyRequest {
     /// 绑定的账号 ID 列表
     #[serde(default)]
     pub bound_credential_ids: Option<Vec<u64>>,
+    /// 缓存策略：选用的出站缓存配置 ID；缺省或 null 为透传
+    #[serde(default)]
+    pub cache_profile_id: Option<String>,
 }
 
 /// 更新 API Key 请求
@@ -831,6 +834,33 @@ pub struct UpdateApiKeyRequest {
     /// 绑定的账号 ID 列表（null 表示清除绑定）
     #[serde(default, deserialize_with = "deserialize_optional_vec_u64")]
     pub bound_credential_ids: Option<Option<Vec<u64>>>,
+    /// 缓存策略（缺失 = 不修改，null = 改为透传，字符串 = 选用该配置）
+    #[serde(default, deserialize_with = "deserialize_optional_string")]
+    pub cache_profile_id: Option<Option<String>>,
+}
+
+/// 区分 JSON 中"字段缺失"与"字段为 null"（String 版本）
+fn deserialize_optional_string<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::deserialize(deserializer).map(Some)
+}
+
+/// 出站缓存配置列表项：配置内容 + 选用它的 API Key 数
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheProfileItem {
+    #[serde(flatten)]
+    pub profile: crate::cache::outbound::OutboundCacheProfile,
+    pub key_count: usize,
+}
+
+/// GET /api/admin/cache-profiles 响应
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheProfileListResponse {
+    pub profiles: Vec<CacheProfileItem>,
 }
 
 /// 区分 JSON 中"字段缺失"与"字段为 null"

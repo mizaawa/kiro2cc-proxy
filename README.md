@@ -689,7 +689,7 @@ bash start_server.sh restart   # 重启
 
 月额度耗尽会标为「额度已用尽」，与临时限流、连接失败和 5xx 分开处理。Messages、Claude Code、Chat、Responses 及搜索共用现有账号调度器：换号不会绕过 API Key 绑定、模型选路或保留额度。上游发出文本、思考或工具调用后，同一轮不再重放。
 
-关闭**出站缓存模拟**会恢复原始统计，不等于清除缓存。要让客户端看到零读、零写，请开启模拟并只保留一条 `0% / 0%` 规则。OpenAI 的 `cached_tokens` 只表示读取；缓存写入包含在总输入中，不单列。本站账本不使用模拟统计。
+**出站缓存模拟按 API Key 生效**：在「缓存模拟」页保存多份缓存配置，再到「API Key → 编辑 → 缓存策略」里给每个 Key 选一份，新建的 Key 默认**透传**（原样上报上游缓存统计）。透传不等于零缓存：要让客户端看到零读零写，选用一份只有 `0% / 0%` 规则的配置。模拟出的缓存写入全部记为 1 小时写入（`ephemeral_1h_input_tokens`），透传时保留上游原有的 5m/1h 拆分。OpenAI 的 `cached_tokens` 只表示读取；缓存写入包含在总输入中，不单列。本站账本始终记录原始值。
 
 ### 多端点负载均衡（v2.8.7+）
 
@@ -751,7 +751,7 @@ Kiro 上游的 4 个接入端点（`ide` / `runtime` / `codewhisperer` / `amazon
 | `thinkingAsText` | 否 | `true` | 思考内容文本化（仅 Claude Code 客户端）：`true` 时把 thinking 块改写为 markdown 引用文本、逐行流式展示（类似 Kiro CLI；终端入口 `cli` 用 ANSI 变暗斜体样式，Claude Desktop、`local-agent` 等其他入口改用无转义的 Markdown 引用块 + 斜体来近似变暗，避免出现 `[2m` / `[0m` 乱码），解决 CC 默认折叠/隐藏 thinking 导致长推理期间像卡住的问题。两种模式下客户端（Claude Code）上下文都包含思考内容，但回传上游时都会整块丢弃：关闭时丢弃原生 thinking 块，开启时丢弃「💭 Thinking」标记行、思考正文与统计行，上游上下文不含思考内容（仅当流被中断、缺少统计行时，保守降级为只剥标记行）。可用环境变量 `THINKING_AS_TEXT` 覆盖 |
 | `thinkingCollapse` | 否 | `true` | 思考结束后折叠（需同时开启 `thinkingAsText`，对 Claude Code 终端 `cli` 与 Claude Desktop 等入口生效，已验证 `cli` 与 Claude Desktop；`local-agent` 等其他入口未验证，若思考内容不可见请关闭本项）：`true` 时思考过程仍逐行实时显示，思考块结束时代理在同一 index 上补发原生 thinking 块，Claude Code 清空流式文本预览并把它落地为原生可折叠的思考消息（默认折叠，Ctrl+O 展开；展开后正文末尾带「N tokens」思考 token 数，折叠态标签由 Claude Code 写死，无法显示），滚动区不再残留整段思考文本。Claude Desktop 等入口同样折叠为原生思考块，按客户端自身方式展开。可用环境变量 `THINKING_COLLAPSE` 覆盖 |
 | `showSessionCredits` | 否 | `false` | 会话 credits 汇总行（所有客户端，含 Codex CLI 等 OpenAI 兼容调用）：`true` 时，每次对话真正结束（`end_turn`，工具调用中间步骤不显示）会在回复末尾追加一行 `▸ Credits: turn 0.86 • session 8.73 \| Time: 12s`，格式对齐 Kiro CLI。`turn` 为本轮（从你最近一次发送消息起，到 Claude Code 显示 `✻ Brewed for Ns` 为止，含工具往返、子代理请求、Stop hook 拦截后继续的部分）的 credits 之和；Stop hook 拦截收尾时，前一次回复末尾的汇总行只含当时已发生的部分，最后一行才是整轮总和，`session` 为当前会话自开启以来的累计，`Time` 为本轮耗时。上游 `meteringEvent` 只返回单次请求的用量、不带累计值，所以累计由代理逐请求累加，重启服务后清零。Claude Code 终端入口 `cli` 为变暗灰色，其他入口与非 Claude Code 客户端为无转义的 Markdown 斜体。该行回传上游前自动剥离，不进入上游上下文、不计入 `output_tokens`；Claude Code 不带工具定义的辅助请求（标题生成、压缩等）不追加；带 `json_schema` 的结构化输出请求对所有客户端都不追加；其他客户端的流式请求即使不带工具也会追加（其流式的标题生成等辅助请求也会带上该行）；暂不支持非流式请求。可用环境变量 `SHOW_SESSION_CREDITS` 覆盖 |
-| `outboundCacheSimulation` | 否 | `{"enabled": false, "zeroCacheOnNonStream": false, "inflationPercent": 100, "rules": [{"readPercent": "90", "writePercent": "60", "weight": 1}]}` | 出站缓存模拟（Admin「缓存模拟」页）：`enabled=true` 时，所有协议（`/v1/messages`、`/cc/v1/messages`、`/v1/chat/completions`、`/v1/responses`）对客户端上报的缓存拆分按此改写，本站点用量统计仍记录原始值。每个请求按 `weight` 抽中一条 `rules`：可分配缓存 = min(总输入, 原始缓存（cache_read + cache_creation）× `inflationPercent`%)（条目未填时用全局值，100 = 不膨胀）；缓存读取 = 可分配缓存 × `readPercent`%；缓存写入 = (可分配缓存 − 读取) × `writePercent`%。`readPercent` / `writePercent` 可填 `90` 或 `50-90`（每个请求在范围内随机取整数，最大 100）。先限制总量再拆分，不会因为膨胀把写入挤成 0。主开关关闭时默认恢复原始上报。独立开关 `zeroCacheOnNonStream=true` 时，省略 `stream` 或指定 `false` 的请求对外缓存读写均为 0，全部计为普通输入，总输入和输出不变；SSE 仍按主开关处理，不改变上游实际缓存或本站账本。原始缓存为 0 时不虚构读写 |
+| `outboundCacheProfiles` | 否 | 无（空列表） | 出站缓存配置列表（Admin「缓存模拟」页维护）。每项 `{"id", "name", "zeroCacheOnNonStream", "inflationPercent", "rules": [{"readPercent", "writePercent", "inflationPercent", "weight"}]}`，名称（不区分大小写）与缓存结构都不能重复，最多 50 份。API Key 的 `cacheProfileId` 指向其中一份时，该 Key 在 `/v1/messages`、`/cc/v1/messages`、`/v1/chat/completions`、`/v1/responses` 上对客户端上报的缓存拆分按配置改写；未选择或配置已删除时透传。每个请求按 `weight` 抽中一条 `rules`：可分配缓存 = min(总输入, 原始缓存（cache_read + cache_creation）× `inflationPercent`%)（条目未填时用配置的值，100 = 不膨胀）；缓存读取 = 可分配缓存 × `readPercent`%；缓存写入 = (可分配缓存 − 读取) × `writePercent`%，全部按 1 小时 TTL 上报。`readPercent` / `writePercent` 可填 `90` 或 `50-90`（每个请求在范围内随机取整数，最大 100）。`zeroCacheOnNonStream=true` 时，选用该配置的 Key 的非流式请求对外缓存读写均为 0，SSE 仍按规则改写。原始缓存为 0 时不虚构读写。3.6.13 及更早的全局 `outboundCacheSimulation` 在首次启动时迁移为「默认配置」（迁移前备份为 `config.json.pre-cache-profiles.bak`）：原主开关开启时，已有 Key 自动选用该配置，上报口径不变；原主开关关闭时 Key 保持透传 |
 | `credentialKeepAliveHours` | 否 | `72` | 账号保活间隔（小时）。账号保活**始终开启、没有开关**：后台定期刷新长期闲置的账号（含被禁用、备用优先级的账号），让 refreshToken 保持活跃，并把轮换后的新 refreshToken 写回账号文件。账号距上次刷新超过该时间才会被保活，低于 24 按 24 处理；账号之间随机错开 30~120 秒、每小时最多处理 5 个，失败不重试，已被服务端撤销的账号会跳过。**只能缓解因闲置导致的过期，无法延长服务端的绝对会话时限（如 IAM Identity Center 的 90 天）。** 可用环境变量 `CREDENTIAL_KEEP_ALIVE_HOURS` 覆盖 |
 | `debugLogs` | 否 | `false` | DEBUG 日志开关：`true` 时控制台、日志文件（`logFile`）与 Admin「查看日志」页三处同步输出 DEBUG 级别事件，可在 Admin 设置页热切换（无需重启）并写回 config.json；关闭后停止捕获新的 DEBUG，已捕获的记录保留。注意该开关返回/保存的是开关状态而非实际生效档位：设置 `RUST_LOG` 环境变量时，其指令仍优先（开关仅在 `RUST_LOG` 基础上追加全局 `debug` 指令，target 定向指令不受影响）。日志量会显著增加，排障后建议关闭。可用环境变量 `DEBUG_LOGS` 覆盖 |
 
@@ -787,7 +787,7 @@ Kiro 上游的 4 个接入端点（`ide` / `runtime` / `codewhisperer` / `amazon
 | 思考内容文本化展示 | `thinkingAsText` | 立即热生效，仅影响之后的新请求 |
 | 思考结束后折叠 | `thinkingCollapse` | 立即热生效，仅影响之后的新请求 |
 | 会话 Credits 汇总行 | `showSessionCredits` | 立即热生效，仅影响之后的新请求 |
-| 缓存模拟（出站） | `outboundCacheSimulation` | 在「缓存模拟」页保存后立即热生效，仅影响之后的新请求；开启期间锁定膨胀比例与规则，同步请求开关仍可单独切换 |
+| 缓存模拟（出站） | `outboundCacheProfiles`、API Key `cacheProfileId` | 保存配置或修改 Key 的缓存策略后立即热生效，仅影响之后的新请求；删除配置时选用它的 Key 改为透传 |
 | DEBUG 日志 | `debugLogs` | 立即热生效，控制台 / 日志文件 / 日志页三处一致 |
 | 分块写入行数上限 | `writeChunkingMaxLines` | 立即热生效，仅影响之后的新请求，`0` 表示不追加约束 |
 | 监听端口 | `port` | 重启服务后生效，范围为 `1–65535` |

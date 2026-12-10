@@ -314,6 +314,8 @@ def check_wire(s, route, mode, stream, enabled, include=True, zero=False):
         for i,u in enumerate(usages):
             r,w=u['cache_read_input_tokens'],u['cache_creation_input_tokens']; tier=u['cache_creation']
             assert tier['ephemeral_5m_input_tokens']+tier['ephemeral_1h_input_tokens']==w
+            # Simulated writes are always 1h; passthrough keeps the upstream's own (5m) tier.
+            assert tier['ephemeral_1h_input_tokens' if enabled else 'ephemeral_5m_input_tokens']==w,u
             if i==len(usages)-1 or mode in ('direct_search','suggestion'): assert (r,w)==(read,write),u
         if zero and not stream:
             assert (r,w,tier['ephemeral_5m_input_tokens'],tier['ephemeral_1h_input_tokens'])==(0,0,0,0),u
@@ -322,16 +324,29 @@ def check_wire(s, route, mode, stream, enabled, include=True, zero=False):
     return total, output
 
 
+def profile_input(name, zero_sync, read='50', write='100', inflation=100):
+    return {'name':name, 'zeroCacheOnNonStream':zero_sync, 'inflationPercent':inflation,
+            'rules':[{'readPercent':read,'writePercent':write,'inflationPercent':None,'weight':1}]}
+
+
+def ensure_profile(s, body):
+    for p in s.admin('cache-profiles')['profiles']:
+        if p['name']==body['name']:
+            return s.admin('cache-profiles/'+p['id'],body,'PUT')['id']
+    return s.admin('cache-profiles',body)['id']
+
+
 def set_cache(s, enabled, zero_sync):
-    config={'enabled':enabled, 'zeroCacheOnNonStream':zero_sync, 'inflationPercent':100,
-            'rules':[{'readPercent':'50','writePercent':'100','inflationPercent':None,'weight':1}]}
-    s.admin('config/outbound-cache',config,'PUT')
-    return config
+    """enabled=False means the key uses passthrough; zero_sync without enabled is no longer
+    expressible (the old global switch), so passthrough ignores it."""
+    pid=ensure_profile(s,profile_input('sync-zero' if zero_sync else 'half',zero_sync)) if enabled else None
+    s.admin(f'api-keys/{s.key_id}',{'cacheProfileId':pid},'PUT')
+    return pid
 
 
 def wire_suite(s, run):
     totals={}; outputs={}
-    for enabled,zero_sync in [(False,False),(True,False),(True,True),(False,True)]:
+    for enabled,zero_sync in [(False,False),(True,False),(True,True)]:
         set_cache(s,enabled,zero_sync)
         for route in ROUTES:
             modes=['text','thinking','tool','tool_result','schema','image','direct_search','suggestion','truncated',
@@ -350,8 +365,8 @@ def wire_suite(s, run):
                             assert output==outputs.setdefault((route,mode,bool(stream)),output), 'output changed with switch'
                     run((enabled,zero_sync,route,mode,'default' if stream is None else 'SSE' if stream else 'JSON',include),test)
 
-    # Disabling simulation is NOT a 0/0 split. Verify 0/0 on every wire format.
-    s.admin('config/outbound-cache',{'enabled':True,'inflationPercent':140,'rules':[{'readPercent':'0','writePercent':'0','weight':1}]},'PUT')
+    # Passthrough is NOT a 0/0 split. Verify a 0/0 profile on every wire format.
+    s.admin(f'api-keys/{s.key_id}',{'cacheProfileId':ensure_profile(s,profile_input('zero',False,'0','0',140))},'PUT')
     for route in ROUTES:
         for stream in (False,True):
             def zero():
@@ -368,29 +383,48 @@ def sync_switch_suite(s, run):
     # The fixture sends 400 actual reads + 100 actual writes. Matching totals on a zero-only
     # upstream would not catch ignored config, lost prompt tokens, or rewritten local records.
     def lifecycle(route):
-        original=set_cache(s,True,False)
+        half=set_cache(s,True,False)
         baseline=check_wire(s,route,'text',False,True)
         stream_baseline=check_wire(s,route,'text',True,True)
-        switched=set_cache(s,True,True)
+        zero=set_cache(s,True,True)
         for stream in (None,False,True):
             pair=check_wire(s,route,'text',stream,True,zero=not stream)
             assert pair==(stream_baseline if stream else baseline), (pair,baseline)
             record=s.admin(f'api-keys/{s.key_id}/usage/records?page_size=1')['records'][0]
             assert (record['cacheReadInputTokens'],record['cacheCreationInputTokens'])==(400,100),record
             assert record['isStream']==bool(stream) and record['inputTokens']==pair[0],record
-        assert s.admin('config/outbound-cache')==switched
+        profiles=s.admin('cache-profiles')['profiles']
         s.restart()
-        assert s.admin('config/outbound-cache')==switched
+        assert s.admin('cache-profiles')['profiles']==profiles
+        key=next(k for k in s.admin('api-keys') if k['id']==s.key_id)
+        assert key['cacheProfileId']==zero,key
         assert check_wire(s,route,'text',None,True,zero=True)==baseline
         assert check_wire(s,route,'text',True,True)==stream_baseline
-        s.admin('config/outbound-cache',original,'PUT')
+        s.admin(f'api-keys/{s.key_id}',{'cacheProfileId':half},'PUT')
         assert check_wire(s,route,'text',False,True)==baseline
-        # 3.6.12 payload/config without the new field must mean off, not zero hits.
-        legacy={k:v for k,v in original.items() if k!='zeroCacheOnNonStream'}
-        s.admin('config/outbound-cache',legacy,'PUT'); s.restart()
-        assert s.admin('config/outbound-cache')==original
-        assert check_wire(s,route,'text',None,True)==baseline
-    for route in ROUTES: run(('sync switch persistence/ledger/restore',route),lambda: lifecycle(route))
+        set_cache(s,False,False)
+        assert check_wire(s,route,'text',False,False)==baseline
+    for route in ROUTES: run(('profile persistence/ledger/restore',route),lambda: lifecycle(route))
+
+    def two_keys():
+        # Keys resolve their own profile: one key simulating must not leak into a passthrough key.
+        pid=set_cache(s,True,False)
+        other=s.admin('api-keys',{'name':'passthrough fixture'})
+        assert 'cacheProfileId' not in other, other
+        for route in ROUTES:
+            for stream in (False,True):
+                key=s.key
+                try:
+                    s.key=other['key']; check_wire(s,route,'text',stream,False)
+                finally:
+                    s.key=key
+                check_wire(s,route,'text',stream,True)
+        # Deleting the profile switches its keys to passthrough on the very next request.
+        s.admin('cache-profiles/'+pid,method='DELETE')
+        key=next(k for k in s.admin('api-keys') if k['id']==s.key_id)
+        assert 'cacheProfileId' not in key, key
+        for route in ROUTES: check_wire(s,route,'text',True,False)
+    run(('per-key isolation / delete resets',),two_keys)
 
     def hot_change(before,after,stream):
         set_cache(s,True,before); entered=threading.Event(); resume=threading.Event()
@@ -408,13 +442,32 @@ def sync_switch_suite(s, run):
         for stream in (False,True): run(('in flight',before,after,stream),lambda: hot_change(before,after,stream))
 
 
+def migration_suite(exe, run):
+    # A 3.6.13 config.json with the global switch on must keep existing keys simulating after upgrade.
+    legacy={'enabled':True,'zeroCacheOnNonStream':False,'inflationPercent':100,
+            'rules':[{'readPercent':'50','writePercent':'100','weight':1}]}
+    with fixture(exe,outboundCacheSimulation=legacy) as s:
+        def migrated():
+            profiles=s.admin('cache-profiles')['profiles']
+            assert [p['id'] for p in profiles]==['default'],profiles
+            keys={k['id']:k for k in s.admin('api-keys')}
+            # Keys were created after the migration ran, so they start as passthrough.
+            assert all('cacheProfileId' not in k for k in keys.values()),keys
+            s.admin(f'api-keys/{s.key_id}',{'cacheProfileId':'default'},'PUT')
+            for route in ROUTES: check_wire(s,route,'text',True,True)
+            s.restart()
+            assert [p['id'] for p in s.admin('cache-profiles')['profiles']]==['default']
+        run(('legacy global config migrates once',),migrated)
+
+
 def fallback_suite(exe, run):
     # No cache counters from the upstream: exercise the actual breakpoint ledger and
     # display scaling. A cold sync write must remain available to a later warm request.
     for route in ROUTES:
         with fixture(exe,promptCacheAccounting=True,promptCacheMinTokens=1,clientTokenPassthrough=False) as s:
             def test():
-                s.mode='no_cache_metering'; set_cache(s,False,True)
+                # Non-streaming requests below, so a zero-sync profile reports 0/0 like the old switch.
+                s.mode='no_cache_metering'; set_cache(s,True,True)
                 b=make_body(route,'text',None)
                 if route in ROUTES[:2]:
                     b['messages'][0]['content']=[{'type':'text','text':PROMPT,
@@ -548,6 +601,7 @@ if __name__=='__main__':
     if 'sync-switch' in suites:
         with fixture(exe) as s: sync_switch_suite(s,run)
         fallback_suite(exe,run)
+        migration_suite(exe,run)
     if 'scheduler' in suites:
         policy_suite(exe,run)
         for load,cli in [('priority',False),('priority',True),('balanced',False),('balanced',True)]:

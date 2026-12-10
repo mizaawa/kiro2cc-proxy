@@ -27,8 +27,10 @@ import {
   setThinkingCollapse,
   getShowSessionCredits,
   setShowSessionCredits,
-  getOutboundCache,
-  setOutboundCache,
+  getCacheProfiles,
+  createCacheProfile,
+  updateCacheProfile,
+  deleteCacheProfile,
   getCliProtocol,
   setCliProtocol,
   getDumpKiroBody,
@@ -74,6 +76,7 @@ import type {
   CreateApiKeyRequest,
   UpdateApiKeyRequest,
   ApiKeyItem,
+  CacheProfileInput,
   ModelItem,
   UiPreferences,
   UpdateUiPreferencesRequest,
@@ -332,23 +335,42 @@ export function useSetShowSessionCredits() {
   })
 }
 
-// 获取出站缓存模拟配置
-export function useOutboundCache() {
+// 缓存配置列表（缓存模拟页与 API Key 缓存策略共用）
+export function useCacheProfiles() {
   return useQuery({
-    queryKey: ['outboundCache'],
-    queryFn: getOutboundCache,
+    queryKey: ['cacheProfiles'],
+    queryFn: getCacheProfiles,
   })
 }
 
-// 保存出站缓存模拟配置
-export function useSetOutboundCache() {
+// 新建缓存配置
+export function useCreateCacheProfile() {
   const queryClient = useQueryClient()
   return useMutation({
-    mutationFn: setOutboundCache,
-    onSuccess: (_response, config) => {
-      queryClient.setQueryData(['outboundCache'], config)
-      return queryClient.invalidateQueries({ queryKey: ['outboundCache'] })
-    },
+    mutationFn: createCacheProfile,
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['cacheProfiles'] }),
+  })
+}
+
+// 修改缓存配置
+export function useUpdateCacheProfile() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: ({ id, input }: { id: string; input: CacheProfileInput }) => updateCacheProfile(id, input),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['cacheProfiles'] }),
+  })
+}
+
+// 删除缓存配置：选用它的 Key 已被后端改回透传，同时刷新 Key 列表
+export function useDeleteCacheProfile() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: deleteCacheProfile,
+    onSuccess: () =>
+      Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['cacheProfiles'] }),
+        queryClient.invalidateQueries({ queryKey: ['apiKeys'] }),
+      ]),
   })
 }
 
@@ -456,6 +478,8 @@ export function useCreateApiKey() {
     mutationFn: (req: CreateApiKeyRequest) => createApiKey(req),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['apiKeys'] })
+      // 缓存配置的「选用 Key 数」随之变化
+      queryClient.invalidateQueries({ queryKey: ['cacheProfiles'] })
     },
   })
 }
@@ -468,6 +492,7 @@ export function useUpdateApiKey() {
       updateApiKey(id, data),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['apiKeys'] })
+      queryClient.invalidateQueries({ queryKey: ['cacheProfiles'] })
     },
   })
 }
@@ -479,6 +504,7 @@ export function useDeleteApiKey() {
     mutationFn: (id: number) => deleteApiKey(id),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['apiKeys'] })
+      queryClient.invalidateQueries({ queryKey: ['cacheProfiles'] })
     },
   })
 }

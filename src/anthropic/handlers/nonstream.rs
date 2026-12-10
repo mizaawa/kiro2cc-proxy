@@ -865,7 +865,7 @@ mod native_tests {
             cache_creation_5m_input_tokens: 750,
             cache_creation_1h_input_tokens: 250,
         };
-        // 原始缓存 8000，膨胀 100%：读 50% = 4000，写 4000*50% = 2000（1h 沿用 25%）
+        // 原始缓存 8000，膨胀 100%：读 50% = 4000，写 4000*50% = 2000（模拟写入全部记为 1h）
         let plan = crate::cache::outbound::OutboundCachePlan {
             rule_index: 0,
             inflation_percent: 100,
@@ -891,7 +891,7 @@ mod native_tests {
                 u.cache_creation_5m_input_tokens,
                 u.cache_creation_1h_input_tokens
             ),
-            (1_500, 500)
+            (0, 2_000)
         );
         assert_eq!(
             super::super::super::usage::outbound_usage(

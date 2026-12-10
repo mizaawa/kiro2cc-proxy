@@ -38,6 +38,8 @@ pub struct ApiKeyContext {
     pub id: u32,
     /// 绑定的账号 ID 列表，None 表示不限制
     pub bound_credential_ids: Option<Vec<u64>>,
+    /// 缓存策略：选用的出站缓存配置 ID，None 表示透传
+    pub cache_profile_id: Option<String>,
 }
 
 /// 应用共享状态
@@ -171,6 +173,7 @@ pub async fn auth_middleware(
                 spending_limit,
                 limit_unit,
                 bound_credential_ids,
+                cache_profile_id,
             } => {
                 // 懒激活：首次使用时激活 key
                 if let Err(e) = manager.activate_key(id) {
@@ -214,6 +217,7 @@ pub async fn auth_middleware(
                 request.extensions_mut().insert(ApiKeyContext {
                     id,
                     bound_credential_ids,
+                    cache_profile_id,
                 });
                 return next.run(request).await;
             }

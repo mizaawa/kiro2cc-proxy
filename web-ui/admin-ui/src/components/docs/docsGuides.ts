@@ -159,8 +159,8 @@ export function buildGuides(baseUrl: string, locale: DocsLocale): GuideSpec[] {
           'Reported cache_read / cache_creation goes through a four-tier fallback: metering truth → prefix estimate → prefix fingerprint → ratio simulation. With promptCacheAccounting on, cache_control breakpoint simulation takes over (isolated per API key + Kiro model), which tracks Anthropic accounting closer but is a local simulation, not Kiro real cost.',
         ),
         c(
-          '「缓存模拟」页可开启模拟缓存出站：所有协议对客户端上报的缓存拆分按全局膨胀比例与加权的自定义结构改写（先将膨胀后的缓存限制在总输入以内，再按读取比例分配读取，按相对写入比例分配剩余缓存），本站点用量统计仍记录原始值。开启期间配置锁定，需先关闭才能修改。',
-          'The Cache Simulation page can turn on outbound cache simulation: the cache split reported to clients on every protocol is rewritten with a global inflation percentage and weighted custom structures (cap the inflated cache at total input, then apply the read percentage to that budget and the relative write percentage to the remainder), while local usage stats keep the original values. Settings are locked while it is on; turn it off to edit them.',
+          '「缓存模拟」页可保存多份缓存配置（名称与缓存结构都不能重复）。在「API Key → 编辑 → 缓存策略」中为每个 Key 选择一份配置，默认透传。选用配置的 Key 在所有协议上对客户端上报的缓存拆分按该配置改写：先将膨胀后的缓存限制在总输入以内，再按读取比例分配读取，按相对写入比例分配剩余缓存，模拟写入全部按 1 小时 TTL 上报。本站点用量统计仍记录原始值。',
+          'The Cache Simulation page stores multiple cache profiles (names and cache structures must be unique). Pick one per key under API Keys → Edit → Cache strategy; the default is passthrough. For keys using a profile, the cache split reported to clients on every protocol is rewritten: cap the inflated cache at total input, apply the read percentage to that budget and the relative write percentage to the remainder, and report all simulated writes with a 1-hour TTL. Local usage stats keep the original values.',
         ),
       ],
     },
