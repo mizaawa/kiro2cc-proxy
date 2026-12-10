@@ -69,6 +69,50 @@ const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub fn build_release_notes() -> Vec<ReleaseNote> {
     let mut notes = vec![
         ReleaseNote {
+            version: "3.7.0".to_string(),
+            is_latest: false,
+            groups: vec![
+                feat_group(vec![
+                    Bilingual::new(
+                        "缓存模拟改为多份配置：可新建多份缓存配置，每份有独立的名称、膨胀比例、同步请求不计缓存开关和加权规则。名称与缓存结构都不能重复。原来的「开启模拟缓存出站」全局开关已移除。",
+                        "Cache Simulation now holds multiple profiles, each with its own name, inflation, non-streaming zero-cache switch and weighted rules. Names and cache structures must be unique. The global outbound simulation switch is removed.",
+                    ),
+                    Bilingual::new(
+                        "API Key 编辑与新建弹窗在「限制方式」下新增「缓存策略」：默认透传，也可选用任意一份缓存配置，只影响该 Key 对客户端上报的缓存。删除配置时，选用它的 Key 自动改回透传。",
+                        "The API key create and edit dialogs add a Cache strategy section under Limit type. Keys default to passthrough or can use any cache profile; only that key's reported cache usage changes. Deleting a profile switches its keys back to passthrough.",
+                    ),
+                    Bilingual::new(
+                        "模型列表静态回退表补充 Claude Opus / Sonnet / Haiku 5.5 系列（含 thinking 版本）（合并上游）",
+                        "The static fallback model list now includes the Claude Opus, Sonnet and Haiku 5.5 series, with thinking variants (merged from upstream)",
+                    ),
+                ]),
+                improve_group(vec![
+                    Bilingual::new(
+                        "模拟出的缓存写入改为全部按 1 小时 TTL 上报（ephemeral_1h_input_tokens），不再计入 5 分钟写入；透传 Key 保留上游原有拆分。",
+                        "Simulated cache writes are now all reported with a 1-hour TTL (ephemeral_1h_input_tokens) instead of 5 minutes. Passthrough keys keep the upstream split.",
+                    ),
+                    Bilingual::new(
+                        "升级时自动迁移旧版全局缓存模拟配置为「默认配置」，并先备份 config.json：原主开关开启时已有 Key 选用该配置，上报口径不变；原主开关关闭时 Key 保持透传。",
+                        "Upgrading migrates the old global cache simulation to a profile named 默认配置 after backing up config.json. If the old switch was on, existing keys use it and reported usage is unchanged; otherwise keys stay on passthrough.",
+                    ),
+                    Bilingual::new(
+                        "导入 Entra ID（External IdP）账号时校验 clientId、tokenEndpoint、issuerUrl、scopes 与 profileArn；刷新前校验 tokenEndpoint 须为默认端口的 https 域名地址（合并上游）",
+                        "Importing Entra ID (External IdP) accounts validates the clientId, tokenEndpoint, issuerUrl, scopes and profileArn, and refresh requires an https tokenEndpoint on a domain with the default port (merged from upstream)",
+                    ),
+                ]),
+                fix_group(vec![
+                    Bilingual::new(
+                        "修复 External IdP 账号的用量、模型列表、Profile 与 MCP 请求缺少 TokenType 头、持有真实 profileArn 的企业账号被排除出 Opus 路由，以及 KAM 导入公共客户端被误判为 social 的问题（合并上游 #80）",
+                        "Fixed External IdP accounts missing the TokenType header on usage, model list, profile and MCP requests, enterprise accounts with a real profileArn being excluded from Opus routing, and KAM import treating public clients as social (merged from upstream #80)",
+                    ),
+                    Bilingual::new(
+                        "修复智能路由伪模型 auto 被计入账号模型数、模型页汇总与余额弹窗支持模型数的问题（合并上游）",
+                        "Fixed the auto smart-routing pseudo model being counted in account model counts, model page totals and the balance dialog (merged from upstream)",
+                    ),
+                ]),
+            ],
+        },
+        ReleaseNote {
             version: "3.6.13".to_string(),
             is_latest: false,
             groups: vec![feat_group(vec![Bilingual::new(
