@@ -5,6 +5,8 @@ on:
     branches:
       - master
   pull_request:
+  # 本 fork 的 push / PR 不会自动触发工作流，发布前手动重跑
+  workflow_dispatch:
 
 permissions:
   contents: read
