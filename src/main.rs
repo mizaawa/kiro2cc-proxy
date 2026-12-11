@@ -332,6 +332,7 @@ async fn main() {
             );
         }
         cache::outbound::set_outbound_cache_profiles(profiles);
+        cache::outbound::set_global_sync_zero(config.outbound_zero_cache_on_non_stream);
     }
 
     // 启动 prompt cache 指纹追踪器（生产模式自动启动 30s 周期 evict 后台任务）

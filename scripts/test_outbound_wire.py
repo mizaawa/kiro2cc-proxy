@@ -353,7 +353,10 @@ def set_cache(s, enabled, zero_sync):
 def wire_suite(s, run):
     totals={}; outputs={}
     # Unbound, then all four combinations on a *bound* profile, not just the default mode.
-    for bound,enabled,zero_sync in [(False,False,False)]+[(True,e,z) for e in (False,True) for z in (False,True)]:
+    cases=[(False,False, False,False)]+[(False,True,e,z) for e in (False,True) for z in (False,True)]
+    cases.extend([(True,False,False,False),(True,True,True,False)])
+    for site,bound,enabled,zero_sync in cases:
+        s.admin('config/outbound-sync-zero',{'enabled':site},'PUT')
         pid=None
         if bound:
             p=profile_input(f'profile-{int(enabled)}-{int(zero_sync)}',zero_sync)
@@ -369,13 +372,14 @@ def wire_suite(s, run):
             for mode in modes:
                 for stream,include in transports:
                     def test():
-                        pair=check_wire(s,route,mode,stream,enabled,include,zero=zero_sync and not stream)
+                        pair=check_wire(s,route,mode,stream,enabled,include,zero=(site or zero_sync) and not stream)
                         if pair is not None:
                             total,output=pair
                             assert total==totals.setdefault((route,mode),total), 'input changed with switch/transport'
                             assert output==outputs.setdefault((route,mode,bool(stream)),output), 'output changed with switch'
-                    run((bound,enabled,zero_sync,route,mode,'default' if stream is None else 'SSE' if stream else 'JSON',include),test)
+                    run((site,bound,enabled,zero_sync,route,mode,'default' if stream is None else 'SSE' if stream else 'JSON',include),test)
 
+    s.admin('config/outbound-sync-zero',{'enabled':False},'PUT')
     # Passthrough is NOT a 0/0 split. Verify a 0/0 profile on every wire format.
     s.admin(f'api-keys/{s.key_id}',{'cacheProfileId':ensure_profile(s,profile_input('zero',False,'0','0',140))},'PUT')
     for route in ROUTES:
@@ -533,6 +537,64 @@ def profile_switch_suite(exe,run):
             run(('independent saved switches',simulate,zero),switches)
 
 
+def global_switch_suite(exe, run):
+    setting='config/outbound-sync-zero'
+    with fixture(exe) as s:
+        pid=set_cache(s,True,False); profile='cache-profiles/'+pid
+        baseline={route:check_wire(s,route,'text',False,True) for route in ROUTES}
+        def parameter_save():
+            s.admin(profile,{'zeroCacheOnNonStream':True},'PATCH')
+            s.admin(profile,{'simulateCache':False},'PATCH')
+            params=profile_input('renamed profile',False); del params['zeroCacheOnNonStream']
+            result=s.admin(profile,params,'PUT')
+            assert result['zeroCacheOnNonStream'] and not result['simulateCache'],result
+            s.restart()
+            for route in ROUTES:
+                assert check_wire(s,route,'text',False,False,zero=True)==baseline[route]
+                check_wire(s,route,'text',True,False)
+            # Explicit booleans in full PUT remain compatible with older integrations.
+            s.admin(profile,{**params,'simulateCache':True,'zeroCacheOnNonStream':False},'PUT')
+        run(('parameter-only PUT preserves independent switches',),parameter_save)
+        def configure():
+            assert s.admin(setting)=={'enabled':False}
+            assert s.admin(setting,{'enabled':True},'PUT')=={'enabled':True}
+            for bad in ({},{'enabled':'true'},{'enabled':False,'cachedTokens':12}):
+                status,_,_=s.request('/api/admin/'+setting,bad,method='PUT'); assert 400<=status<500,status
+            s.restart(); assert s.admin(setting)=={'enabled':True}
+        run(('global persists; rejected settings do not clear it',),configure)
+        # Passthrough, simulated, and a key with its own sync override, in the same server.
+        own=s.admin('api-keys',{'name':'own override','cacheProfileId':ensure_profile(s,profile_input('own',True))})['key']
+        for site in (True,False):
+            s.admin(setting,{'enabled':site},'PUT')
+            for route in ROUTES:
+                for key,sim,local in ((s.bound,False,False),(s.key,True,False),(own,True,True)):
+                    def verify():
+                        for stream in (None,False,True):
+                            pair=check_wire(s,route,'text',stream,sim,zero=(site or local) and not stream,key=key)
+                            if not stream: assert pair==baseline[route],pair
+                        if site and key==s.key:
+                            check_wire(s,route,'text',False,sim,zero=True)
+                            rec=s.admin(f'api-keys/{s.key_id}/usage/records?page_size=1')['records'][0]
+                            assert (rec['cacheReadInputTokens'],rec['cacheCreationInputTokens'])==(400,100)
+                            assert (rec['outboundCache']['cacheReadInputTokens'],rec['outboundCache']['cacheCreationInputTokens'])==(0,0)
+                    run(('global priority',site,sim,local,route),verify)
+        for route in ROUTES:
+            for before in (False,True):
+                def in_flight():
+                    s.admin(setting,{'enabled':before},'PUT')
+                    entered,resume=threading.Event(),threading.Event()
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        s.gate=(entered,resume)
+                        try:
+                            pending=pool.submit(check_wire,s,route,'text',None,True,True,before)
+                            assert entered.wait(5)
+                            s.admin(setting,{'enabled':not before},'PUT')
+                        finally: resume.set(); s.gate=None
+                        assert pending.result()==baseline[route]
+                    assert check_wire(s,route,'text',None,True,zero=not before)==baseline[route]
+                run(('global in-flight snapshot',route,before),in_flight)
+
+
 def fallback_suite(exe, run):
     # No cache counters from the upstream: exercise the actual breakpoint ledger and
     # display scaling. A cold sync write must remain available to a later warm request.
@@ -679,10 +741,12 @@ if __name__=='__main__':
             env.update(CACHE_FIXTURE_ORIGIN=s.origin,CACHE_FIXTURE_ADMIN=s.admin_password)
             subprocess.run(['node',str(Path(__file__).with_name('test_cache_profile_ui.cjs'))],env=env,check=True,timeout=65)
             for route in ROUTES:
-                run(('browser to wire',route),lambda: (check_wire(s,route,'text',None,True,zero=True),check_wire(s,route,'text',True,True)))
+                run(('browser to wire',route),lambda: (check_wire(s,route,'text',None,True,zero=True),check_wire(s,route,'text',True,True),
+                    check_wire(s,route,'text',False,False,zero=True,key=s.bound),check_wire(s,route,'text',True,False,key=s.bound)))
     if 'wire' in suites:
         with fixture(exe) as s: wire_suite(s,run)
     if 'sync-switch' in suites:
+        global_switch_suite(exe,run)
         with fixture(exe) as s: sync_switch_suite(s,run)
         fallback_suite(exe,run)
         migration_suite(exe,run)

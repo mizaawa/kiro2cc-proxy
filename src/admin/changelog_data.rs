@@ -69,6 +69,20 @@ const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub fn build_release_notes() -> Vec<ReleaseNote> {
     let mut notes = vec![
         ReleaseNote {
+            version: "3.7.2".to_string(),
+            is_latest: false,
+            groups: vec![fix_group(vec![
+                Bilingual::new(
+                    "修复编辑策略名称或规则时重置已启用的同步零缓存开关。独立开关仅在明确设置时改变，规则保存不再回写旧页面状态。",
+                    "Saving profile parameters no longer resets cache switches omitted by a client or replays stale switch values from another tab.",
+                ),
+                Bilingual::new(
+                    "缓存模拟页新增全局同步零缓存开关；开启时所有 Key 的非流式 Messages、Chat 与 Responses 都只报普通输入和输出。关闭后恢复各 Key 原有策略，SSE 和计费账本不变。",
+                    "Add an explicit site-wide non-streaming zero-cache override across Messages, Chat and Responses, including passthrough keys. Turning it off restores per-key settings; streams and billing are unchanged.",
+                ),
+            ])],
+        },
+        ReleaseNote {
             version: "3.7.1".to_string(),
             is_latest: false,
             groups: vec![fix_group(vec![

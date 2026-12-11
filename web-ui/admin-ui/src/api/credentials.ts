@@ -235,8 +235,18 @@ export async function createCacheProfile(input: CacheProfileInput): Promise<Cach
 
 // 修改缓存配置
 export async function updateCacheProfile(id: string, input: CacheProfileInput): Promise<CacheProfile> {
-  const { data } = await api.put<CacheProfile>(`/cache-profiles/${encodeURIComponent(id)}`, input)
+  // Saved switches have their own PATCH. A stale parameter editor must never replay them.
+  const { name, inflationPercent, rules } = input
+  const { data } = await api.put<CacheProfile>(`/cache-profiles/${encodeURIComponent(id)}`, { name, inflationPercent, rules })
   return data
+}
+
+export async function getGlobalSyncZero(): Promise<boolean> {
+  return (await api.get<{ enabled: boolean }>('/config/outbound-sync-zero')).data.enabled
+}
+
+export async function setGlobalSyncZero(enabled: boolean): Promise<boolean> {
+  return (await api.put<{ enabled: boolean }>('/config/outbound-sync-zero', { enabled })).data.enabled
 }
 
 export type CacheSwitch = 'zeroCacheOnNonStream' | 'simulateCache'

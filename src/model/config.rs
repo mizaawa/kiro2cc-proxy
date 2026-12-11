@@ -241,6 +241,10 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbound_cache_profiles: Option<Vec<crate::cache::outbound::OutboundCacheProfile>>,
 
+    /// 全局非流式出站零缓存，优先于透传和每一份缓存策略；默认关闭。
+    #[serde(default)]
+    pub outbound_zero_cache_on_non_stream: bool,
+
     /// 旧版（≤ 3.6.13）全局出站缓存模拟配置，仅在启动时迁移为一份缓存配置后从 config.json 移除
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbound_cache_simulation: Option<crate::cache::outbound::LegacyOutboundCacheConfig>,
@@ -390,6 +394,7 @@ impl Default for Config {
             thinking_collapse: default_true(),
             show_session_credits: false,
             outbound_cache_profiles: None,
+            outbound_zero_cache_on_non_stream: false,
             outbound_cache_simulation: None,
             credential_keep_alive_hours: default_credential_keep_alive_hours(),
             write_chunking_max_lines: default_write_chunking_max_lines(),

@@ -31,6 +31,8 @@ import {
   createCacheProfile,
   updateCacheProfile,
   setProfileSwitch,
+  getGlobalSyncZero,
+  setGlobalSyncZero,
   type CacheSwitch,
   deleteCacheProfile,
   getCliProtocol,
@@ -362,6 +364,18 @@ export function useUpdateCacheProfile() {
     mutationFn: ({ id, input }: { id: string; input: CacheProfileInput }) => updateCacheProfile(id, input),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['cacheProfiles'] }),
   })
+}
+
+export function useGlobalSyncZero() {
+  return useQuery({ queryKey: ['globalSyncZero'], queryFn: getGlobalSyncZero })
+}
+
+export function useSetGlobalSyncZero() {
+  const qc = useQueryClient()
+  return useMutation({ mutationFn: setGlobalSyncZero, onSuccess: (value) => {
+    qc.setQueryData(['globalSyncZero'], value)
+    return qc.invalidateQueries({ queryKey: ['globalSyncZero'] })
+  } })
 }
 
 export function useSetProfileSwitch() {

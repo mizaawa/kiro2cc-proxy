@@ -504,6 +504,41 @@ fn persist_show_session_credits(
     })
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GlobalSyncCacheSetting {
+    enabled: bool,
+}
+
+pub async fn get_global_sync_zero() -> Json<GlobalSyncCacheSetting> {
+    Json(GlobalSyncCacheSetting {
+        enabled: crate::cache::outbound::global_sync_zero(),
+    })
+}
+
+pub async fn put_global_sync_zero(
+    State(state): State<AdminState>,
+    Json(setting): Json<GlobalSyncCacheSetting>,
+) -> Response {
+    let _guard = state.persist_lock.lock();
+    if let Some(path) = &state.config_path
+        && let Err(e) = persist_config_field(path, |json| {
+            json["outboundZeroCacheOnNonStream"] = serde_json::Value::Bool(setting.enabled);
+        })
+    {
+        tracing::error!("保存全局同步零缓存开关失败: {e}");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(super::types::AdminErrorResponse::internal_error(
+                "未保存全局开关，运行时配置未改变",
+            )),
+        )
+            .into_response();
+    }
+    crate::cache::outbound::set_global_sync_zero(setting.enabled);
+    Json(setting).into_response()
+}
+
 /// GET /api/admin/cache-profiles
 /// 列出所有出站缓存配置，附带每份被多少个 API Key 选用
 pub async fn list_cache_profiles(State(state): State<AdminState>) -> impl IntoResponse {
@@ -591,7 +626,7 @@ pub async fn create_cache_profile(
     };
     let _guard = state.persist_lock.lock();
     let mut profiles = crate::cache::outbound::outbound_cache_profiles();
-    let profile = input.into_profile(crate::cache::outbound::new_profile_id());
+    let profile = input.into_profile(crate::cache::outbound::new_profile_id(), None);
     profiles.push(profile.clone());
     if let Err(resp) = commit_cache_profiles(&state, profiles) {
         return resp;
@@ -627,7 +662,9 @@ pub async fn update_cache_profile(
         Ok(input) => input,
         Err(resp) => return resp,
     };
-    change_cache_profile(&state, &id, |slot| *slot = input.into_profile(id.clone()))
+    change_cache_profile(&state, &id, |slot| {
+        *slot = input.into_profile(id.clone(), Some(slot))
+    })
 }
 
 /// A switch click must not submit stale rules (or an unrelated, invalid editor draft).

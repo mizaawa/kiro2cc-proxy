@@ -20,6 +20,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::RwLock;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -179,12 +180,12 @@ fn default_simulate_cache() -> bool {
 pub struct OutboundCacheProfileInput {
     /// 配置名称（展示在 API Key 的缓存策略选项上）
     pub name: String,
-    /// 非流式下游响应仅上报普通输入/输出，默认关闭
+    /// 非流式下游响应仅上报普通输入/输出，创建时默认关闭，更新时缺省保留原值
     #[serde(default)]
-    pub zero_cache_on_non_stream: bool,
-    /// 是否用加权规则改写未被同步零缓存覆盖的请求；旧版配置缺省为 true。
-    #[serde(default = "default_simulate_cache")]
-    pub simulate_cache: bool,
+    pub zero_cache_on_non_stream: Option<bool>,
+    /// 是否用加权规则改写未被同步零缓存覆盖的请求；创建时默认 true，更新时缺省保留原值。
+    #[serde(default)]
+    pub simulate_cache: Option<bool>,
     /// 配置的缓存膨胀比例（%），默认 100（不膨胀）
     #[serde(default = "default_inflation_percent")]
     pub inflation_percent: u32,
@@ -305,12 +306,20 @@ impl OutboundCacheProfileInput {
         validate_structure(self.inflation_percent, &self.rules)
     }
 
-    pub fn into_profile(self, id: String) -> OutboundCacheProfile {
+    pub fn into_profile(
+        self,
+        id: String,
+        previous: Option<&OutboundCacheProfile>,
+    ) -> OutboundCacheProfile {
         OutboundCacheProfile {
             id,
             name: self.name,
-            simulate_cache: self.simulate_cache,
-            zero_cache_on_non_stream: self.zero_cache_on_non_stream,
+            simulate_cache: self
+                .simulate_cache
+                .unwrap_or_else(|| previous.is_none_or(|p| p.simulate_cache)),
+            zero_cache_on_non_stream: self
+                .zero_cache_on_non_stream
+                .unwrap_or_else(|| previous.is_some_and(|p| p.zero_cache_on_non_stream)),
             inflation_percent: self.inflation_percent,
             rules: self.rules,
         }
@@ -454,6 +463,17 @@ impl OutboundCachePlan {
 static OUTBOUND_PROFILES: LazyLock<RwLock<Vec<OutboundCacheProfile>>> =
     LazyLock::new(|| RwLock::new(Vec::new()));
 
+// Explicit server-wide override; never infer it from an individual profile.
+static ZERO_CACHE_ON_NON_STREAM: AtomicBool = AtomicBool::new(false);
+
+pub fn global_sync_zero() -> bool {
+    ZERO_CACHE_ON_NON_STREAM.load(Ordering::Acquire)
+}
+
+pub fn set_global_sync_zero(enabled: bool) {
+    ZERO_CACHE_ON_NON_STREAM.store(enabled, Ordering::Release);
+}
+
 /// 替换运行时配置列表（调用方须先 `validate_profiles`）
 pub fn set_outbound_cache_profiles(profiles: Vec<OutboundCacheProfile>) {
     *OUTBOUND_PROFILES.write() = profiles;
@@ -470,6 +490,9 @@ pub fn outbound_policy_for_request(
     profile_id: Option<&str>,
     client_stream: bool,
 ) -> OutboundCachePolicy {
+    if !client_stream && global_sync_zero() {
+        return OutboundCachePolicy::PlainInput;
+    }
     policy_in(&OUTBOUND_PROFILES.read(), profile_id, client_stream)
 }
 
@@ -627,19 +650,20 @@ mod tests {
             serde_json::from_str(r#"{"name":"  稳定命中  "}"#).unwrap();
         let input = input.normalized();
         assert_eq!(input.name, "稳定命中");
-        assert!(!input.zero_cache_on_non_stream);
+        assert_eq!(input.zero_cache_on_non_stream, None);
+        assert_eq!(input.simulate_cache, None);
         assert_eq!(input.inflation_percent, 100);
         assert_eq!(input.rules, vec![rule("90", "60", None, 1)]);
         assert!(input.validate().is_ok());
 
         let p = OutboundCacheProfileInput {
             name: "A".into(),
-            simulate_cache: true,
-            zero_cache_on_non_stream: true,
+            simulate_cache: Some(true),
+            zero_cache_on_non_stream: Some(true),
             inflation_percent: 120,
             rules: vec![rule("50-90", "60", Some(150), 3)],
         }
-        .into_profile("cp-1".into());
+        .into_profile("cp-1".into(), None);
         assert_eq!(
             serde_json::to_value(&p).unwrap(),
             serde_json::json!({

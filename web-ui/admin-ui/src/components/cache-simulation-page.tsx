@@ -14,6 +14,8 @@ import {
   useDeleteCacheProfile,
   useUpdateCacheProfile,
   useSetProfileSwitch,
+  useGlobalSyncZero,
+  useSetGlobalSyncZero,
 } from '@/hooks/use-credentials'
 import { toast } from '@/lib/toast'
 import { extractErrorMessage } from '@/lib/utils'
@@ -57,6 +59,30 @@ const PROFILE_ITEM_ON = 'bg-brand-soft shadow-[inset_0_0_0_0.5px_var(--brand-lin
 const PROFILE_ITEM_OFF = 'hover:bg-[color-mix(in_srgb,var(--brand-soft)_45%,transparent)]'
 /** 新建配置在列表中的占位 ID（未保存，不提交后端） */
 const NEW_ID = '__new__'
+
+function GlobalSyncSection() {
+  const { t } = useTranslation()
+  const setting = useGlobalSyncZero()
+  const update = useSetGlobalSyncZero()
+  return (
+    <div className="mb-5">
+      <Section icon={SlidersHorizontal} title={t('outboundCache.siteSettings')}>
+        <Row label={t('outboundCache.siteZero')} desc={t('outboundCache.siteZeroDesc')}>
+          {setting.isError ? (
+            <Button variant="outline" onClick={() => setting.refetch()}>{t('common.retry')}</Button>
+          ) : (
+            <Sw label={t('outboundCache.siteZero')} on={setting.data === true}
+              disabled={setting.data === undefined || update.isPending}
+              onToggle={() => update.mutate(!setting.data, {
+                onSuccess: () => toast.success(t('outboundCache.saved')),
+                onError: (e) => toast.error(extractErrorMessage(e)),
+              })} />
+          )}
+        </Row>
+      </Section>
+    </div>
+  )
+}
 
 export function CacheSimulationPage() {
   const { t } = useTranslation()
@@ -166,7 +192,7 @@ export function CacheSimulationPage() {
       toast.error(t('outboundCache.duplicateStructure', { name: duplicate.name }))
       return
     }
-    const input = draftToInput(saved ? { ...draft, simulateCache: saved.simulateCache, zeroCacheOnNonStream: saved.zeroCacheOnNonStream } : draft)
+    const input = draftToInput(draft)
     const onError = (e: unknown) => toast.error(extractErrorMessage(e))
     if (isNew) {
       createProfile(input, {
@@ -331,6 +357,7 @@ export function CacheSimulationPage() {
     return (
       <div>
         {head}
+        <GlobalSyncSection />
         <div className="grid gap-5 pb-[26px] xl:grid-cols-[256px_minmax(0,1fr)]">{profileList}</div>
       </div>
     )
@@ -341,6 +368,7 @@ export function CacheSimulationPage() {
   return (
     <div>
       {head}
+      <GlobalSyncSection />
       <div className="grid gap-5 pb-[26px] xl:grid-cols-[256px_minmax(0,1fr)]">
         {profileList}
 
