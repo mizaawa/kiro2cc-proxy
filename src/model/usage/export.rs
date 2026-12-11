@@ -341,6 +341,7 @@ mod tests {
             credits_used: Some(0.02),
             cache_read_input_tokens: Some(40),
             cache_creation_input_tokens: None,
+            outbound_cache: None,
             cache_creation_5m_input_tokens: 0,
             cache_creation_1h_input_tokens: 0,
             created_at: utc_at(created_at),

@@ -1,6 +1,6 @@
 """Run against a built kiro2cc-proxy. Requires Python 3.10+ and cryptography.
 The only upstream is a loopback TLS fixture; no real accounts, hosts file or OS trust changes.
-Usage: python scripts/test_outbound_wire.py path/to/kiro2cc-proxy [wire|sync-switch|scheduler]
+Usage: python scripts/test_outbound_wire.py path/to/kiro2cc-proxy [wire|sync-switch|scheduler|profiles|browser]
 """
 import base64
 import contextlib
@@ -75,7 +75,7 @@ def tool(name):
 
 
 @contextlib.contextmanager
-def fixture(exe, **config_overrides):
+def fixture(exe, *, existing_key=False, **config_overrides):
     with tempfile.TemporaryDirectory(prefix='outbound-wire-') as temp:
         root = Path(temp); tls = tls_context(root)
         class State:
@@ -161,6 +161,12 @@ def fixture(exe, **config_overrides):
                 'id':i,'priority':i,'authMethod':'social','accessToken':f'fixture-{i}','refreshToken':f'fixture-{i}',
                 'expiresAt':(dt.datetime.now(dt.timezone.utc)+dt.timedelta(days=3)).isoformat(),
                 'machineId':str(i)*64,'subscriptionTitle':'KIRO PRO','thinkingAdaptive':True} for i in (1,2)]))
+            if existing_key:
+                s.legacy_key = secrets.token_hex(24)
+                (root/'api_keys.json').write_text(json.dumps([{'id':7,'key':s.legacy_key,'name':'pre-upgrade',
+                    'createdAt':dt.datetime.now(dt.timezone.utc).isoformat(),
+                    **({'cacheProfileId':existing_key} if isinstance(existing_key,str) else {})}]))
+            s.origin=f'http://127.0.0.1:{port}'; s.admin_password=admin
             env={k:v for k,v in os.environ.items() if not k.startswith(('KIRO_','CREDENTIAL_','GH_','GITHUB_'))}
             env.update(SSL_CERT_FILE=str(root/'ca.pem'), HTTP_PROXY=proxy, HTTPS_PROXY=proxy, NO_PROXY='127.0.0.1,localhost',RUST_LOG='warn')
             opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -251,10 +257,10 @@ def visible_text(route, raw, stream):
     return ''.join(e['delta']['text'] for e in events if e.get('delta',{}).get('type')=='text_delta')
 
 
-def check_wire(s, route, mode, stream, enabled, include=True, zero=False):
+def check_wire(s, route, mode, stream, enabled, include=True, zero=False, key=None):
     s.calls.clear(); s.models.clear(); s.mcp=0; s.mode=mode
     chat, resp = route==ROUTES[2], route==ROUTES[3]
-    status, raw, _=s.request(route,make_body(route,mode,stream,include),s.key,
+    status, raw, _=s.request(route,make_body(route,mode,stream,include),key or s.key,
                               headers={'x-web-search-mode':'model'} if mode.startswith('bridge') else None)
     events=([json.loads(line[5:]) for line in raw.splitlines() if line.startswith('data:') and line[5:].strip()!='[DONE]']
             if stream and status==200 else [])
@@ -306,7 +312,8 @@ def check_wire(s, route, mode, stream, enabled, include=True, zero=False):
     read,write=(0,0) if zero or mode in ('suggestion','direct_search') else (250,250) if enabled else (400,100)
     if chat or resp:
         usage=usages[-1]; prefix='prompt' if chat else 'input'; total=usage[prefix+'_tokens']
-        assert usage[prefix+'_tokens_details']['cached_tokens']==read,usage
+        details=usage[prefix+'_tokens_details']
+        assert (details['cached_tokens'],details['cache_write_tokens'])==(read,write),usage
         output=usage['completion_tokens' if chat else 'output_tokens']
         assert usage['total_tokens']==total+output and total>=read+write,usage
         assert not any(k.startswith(('cache_creation', 'cache_write')) for k in usage),usage
@@ -337,8 +344,7 @@ def ensure_profile(s, body):
 
 
 def set_cache(s, enabled, zero_sync):
-    """enabled=False means the key uses passthrough; zero_sync without enabled is no longer
-    expressible (the old global switch), so passthrough ignores it."""
+    """Bind a simulated profile or explicitly unbind the fixture key (passthrough)."""
     pid=ensure_profile(s,profile_input('sync-zero' if zero_sync else 'half',zero_sync)) if enabled else None
     s.admin(f'api-keys/{s.key_id}',{'cacheProfileId':pid},'PUT')
     return pid
@@ -346,8 +352,13 @@ def set_cache(s, enabled, zero_sync):
 
 def wire_suite(s, run):
     totals={}; outputs={}
-    for enabled,zero_sync in [(False,False),(True,False),(True,True)]:
-        set_cache(s,enabled,zero_sync)
+    # Unbound, then all four combinations on a *bound* profile, not just the default mode.
+    for bound,enabled,zero_sync in [(False,False,False)]+[(True,e,z) for e in (False,True) for z in (False,True)]:
+        pid=None
+        if bound:
+            p=profile_input(f'profile-{int(enabled)}-{int(zero_sync)}',zero_sync)
+            pid=ensure_profile(s,{**p,'simulateCache':enabled})
+        s.admin(f'api-keys/{s.key_id}',{'cacheProfileId':pid},'PUT')
         for route in ROUTES:
             modes=['text','thinking','tool','tool_result','schema','image','direct_search','suggestion','truncated',
                    'late_error','late_exception','partial_frame','invalid_crc']
@@ -363,7 +374,7 @@ def wire_suite(s, run):
                             total,output=pair
                             assert total==totals.setdefault((route,mode),total), 'input changed with switch/transport'
                             assert output==outputs.setdefault((route,mode,bool(stream)),output), 'output changed with switch'
-                    run((enabled,zero_sync,route,mode,'default' if stream is None else 'SSE' if stream else 'JSON',include),test)
+                    run((bound,enabled,zero_sync,route,mode,'default' if stream is None else 'SSE' if stream else 'JSON',include),test)
 
     # Passthrough is NOT a 0/0 split. Verify a 0/0 profile on every wire format.
     s.admin(f'api-keys/{s.key_id}',{'cacheProfileId':ensure_profile(s,profile_input('zero',False,'0','0',140))},'PUT')
@@ -393,6 +404,9 @@ def sync_switch_suite(s, run):
             record=s.admin(f'api-keys/{s.key_id}/usage/records?page_size=1')['records'][0]
             assert (record['cacheReadInputTokens'],record['cacheCreationInputTokens'])==(400,100),record
             assert record['isStream']==bool(stream) and record['inputTokens']==pair[0],record
+            displayed=record['outboundCache']; r,w=(250,250) if stream else (0,0)
+            assert (displayed['inputTokens'],displayed['cacheReadInputTokens'],displayed['cacheCreationInputTokens'])==(pair[0]-r-w,r,w),displayed
+            assert (displayed['cacheCreation5mInputTokens'],displayed['cacheCreation1hInputTokens'])==(0,w),displayed
         profiles=s.admin('cache-profiles')['profiles']
         s.restart()
         assert s.admin('cache-profiles')['profiles']==profiles
@@ -426,38 +440,97 @@ def sync_switch_suite(s, run):
         for route in ROUTES: check_wire(s,route,'text',True,False)
     run(('per-key isolation / delete resets',),two_keys)
 
-    def hot_change(before,after,stream):
-        set_cache(s,True,before); entered=threading.Event(); resume=threading.Event()
+    # Change the same profile via the UI's PATCH while an admitted request is blocked upstream.
+    # Keep the same 50/100 split as check_wire, but give this profile its own structure.
+    hot=profile_input('hot',False); hot['rules'][0]['weight']=3
+    hot_id=ensure_profile(s,hot); path='cache-profiles/'+hot_id
+    s.admin(f'api-keys/{s.key_id}',{'cacheProfileId':hot_id},'PUT')
+    def hot_change(route,before,after,stream):
+        s.admin(path,{'zeroCacheOnNonStream':before},'PATCH'); entered=threading.Event(); resume=threading.Event()
         with ThreadPoolExecutor(max_workers=1) as worker:
             s.gate=(entered,resume)
             try:
-                result=worker.submit(check_wire,s,ROUTES[0],'text',stream,True,True,before and not stream)
+                result=worker.submit(check_wire,s,route,'text',stream,True,True,before and not stream)
                 assert entered.wait(5), 'upstream was not reached'
-                set_cache(s,True,after)
+                s.admin(path,{'zeroCacheOnNonStream':after},'PATCH')
             finally:
                 resume.set(); s.gate=None
             prior=result.result()
-        assert check_wire(s,ROUTES[0],'text',stream,True,zero=after and not stream)==prior
-    for before,after in [(False,True),(True,False)]:
-        for stream in (False,True): run(('in flight',before,after,stream),lambda: hot_change(before,after,stream))
+        assert check_wire(s,route,'text',stream,True,zero=after and not stream)==prior
+    for route in ROUTES:
+        for before,after in [(False,True),(True,False)]:
+            for stream in (False,True): run(('in flight',route,before,after,stream),lambda: hot_change(route,before,after,stream))
 
 
 def migration_suite(exe, run):
-    # A 3.6.13 config.json with the global switch on must keep existing keys simulating after upgrade.
-    legacy={'enabled':True,'zeroCacheOnNonStream':False,'inflationPercent':100,
-            'rules':[{'readPercent':'50','writePercent':'100','weight':1}]}
-    with fixture(exe,outboundCacheSimulation=legacy) as s:
-        def migrated():
-            profiles=s.admin('cache-profiles')['profiles']
-            assert [p['id'] for p in profiles]==['default'],profiles
-            keys={k['id']:k for k in s.admin('api-keys')}
-            # Keys were created after the migration ran, so they start as passthrough.
-            assert all('cacheProfileId' not in k for k in keys.values()),keys
-            s.admin(f'api-keys/{s.key_id}',{'cacheProfileId':'default'},'PUT')
-            for route in ROUTES: check_wire(s,route,'text',True,True)
-            s.restart()
-            assert [p['id'] for p in s.admin('cache-profiles')['profiles']]==['default']
-        run(('legacy global config migrates once',),migrated)
+    # A key that was already present BEFORE the upgrade, vs a new, unbound key.
+    for simulate in (False,True):
+        for zero_sync in (False,True):
+            config=profile_input('legacy',zero_sync); config['enabled']=simulate
+            with fixture(exe,existing_key=True,outboundCacheSimulation=config) as s:
+                for route in ROUTES:
+                    def test():
+                        for stream in (None,False,True):
+                            check_wire(s,route,'text',stream,simulate,zero=zero_sync and not stream,key=s.legacy_key)
+                            check_wire(s,route,'text',stream,False)
+                    run(('migration',simulate,zero_sync,route),test)
+                def restart():
+                    s.restart(); keys={k['id']:k for k in s.admin('api-keys')}
+                    assert keys[7].get('cacheProfileId')==('default' if simulate or zero_sync else None)
+                    assert not keys[s.key_id].get('cacheProfileId')
+                    check_wire(s,ROUTES[0],'text',None,simulate,zero=zero_sync,key=s.legacy_key)
+                    check_wire(s,ROUTES[0],'text',True,simulate,key=s.legacy_key)
+                run(('migration restart',simulate,zero_sync),restart)
+
+
+def profile_switch_suite(exe,run):
+    # Actual 3.7.0 on-disk shape: no simulateCache field. Never adopt unrelated passthrough keys.
+    v370={'id':'cp-v370',**profile_input('already saved', True)}
+    with fixture(exe,existing_key=v370['id'],outboundCacheProfiles=[v370]) as s:
+        for route in ROUTES:
+            def upgrade():
+                for stream in (None,False,True):
+                    check_wire(s,route,'text',stream,True,zero=not stream,key=s.legacy_key)
+                    check_wire(s,route,'text',stream,False)
+            run(('3.7.0 bound vs unbound',route),upgrade)
+    with fixture(exe) as s:
+        pid=set_cache(s,True,False); path='cache-profiles/'+pid
+        other=s.admin('api-keys',{'name':'other fixture'})['key']
+        def change():
+            before=next(p for p in s.admin('cache-profiles')['profiles'] if p['id']==pid)
+            changed=s.admin(path,{'zeroCacheOnNonStream':True},'PATCH')
+            assert changed=={**before,'zeroCacheOnNonStream':True}
+            # Confirm missing/extra fields cannot clobber other settings.
+            for bad in ({},{'zeroCacheOnNonStream':False,'rules':[]},{'zeroCacheOnNonStream':'true'},
+                        {'simulateCache':False,'zeroCacheOnNonStream':True}, {'simulateCache':None}):
+                code,_,_=s.request('/api/admin/'+path,bad,method='PATCH'); assert 400<=code<500, code
+            assert next(p for p in s.admin('cache-profiles')['profiles'] if p['id']==pid)==changed
+        run(('immediate patch / unchanged rules',),change)
+        for route in ROUTES:
+            def isolated():
+                for stream in (None,False,True):
+                    check_wire(s,route,'text',stream,True,zero=not stream)
+                    check_wire(s,route,'text',stream,False,key=other)
+            run(('patch scope',route),isolated)
+        def restore():
+            s.restart(); check_wire(s,ROUTES[2],'text',None,True,zero=True)
+            s.admin(path,{'zeroCacheOnNonStream':False},'PATCH'); check_wire(s,ROUTES[2],'text',False,True)
+            # Rejected duplicate cannot silently change the active profile.
+            ensure_profile(s,profile_input('distinct zero-sync',True))
+            status,_,_=s.request('/api/admin/'+path,{'zeroCacheOnNonStream':True},method='PATCH'); assert status==400,status
+            check_wire(s,ROUTES[0],'text',False,True)
+        run(('restart / restore / rejected duplicate',),restore)
+        for simulate,zero in [(False,False),(False,True),(True,False)]:
+            def switches():
+                # Switch off zero before enabling simulation to avoid the intentional duplicate above.
+                if not zero: s.admin(path,{'zeroCacheOnNonStream':False},'PATCH')
+                s.admin(path,{'simulateCache':simulate},'PATCH')
+                if zero: s.admin(path,{'zeroCacheOnNonStream':True},'PATCH')
+                s.restart()
+                for route in ROUTES:
+                    for stream in (None,False,True):
+                        check_wire(s,route,'text',stream,simulate,zero=zero and not stream)
+            run(('independent saved switches',simulate,zero),switches)
 
 
 def fallback_suite(exe, run):
@@ -481,8 +554,9 @@ def fallback_suite(exe, run):
                         assert sum(u['cache_creation'].values())==write
                         return (u['input_tokens']+read+write,u['output_tokens']),read,write,record
                     prefix='prompt' if route==ROUTES[2] else 'input'; output='completion_tokens' if prefix=='prompt' else 'output_tokens'
-                    return (u[prefix+'_tokens'],u[output]),u[prefix+'_tokens_details']['cached_tokens'],0,record
+                    return (u[prefix+'_tokens'],u[output]),u[prefix+'_tokens_details']['cached_tokens'],u[prefix+'_tokens_details']['cache_write_tokens'],record
                 cold,r,w,record=usage()
+                assert record['outboundCache']['inputTokens']==cold[0] and record['outboundCache']['cacheCreationInputTokens']==0,record
                 assert (r,w)==(0,0) and record['cacheCreationInputTokens']>0 and 0<cold[0]<record['inputTokens'],(cold,r,w,record)
                 warm,r,w,rec=usage()
                 assert warm==cold and (r,w)==(0,0) and rec['cacheReadInputTokens']>0,(warm,r,w,rec)
@@ -596,6 +670,16 @@ if __name__=='__main__':
         try: test(); passed+=1
         except (AssertionError, KeyError, TypeError, ValueError, RuntimeError) as e:
             errors.append((label,str(e))); print('FAIL',label,repr(e)[:480],flush=True)
+    if 'profiles' in suites or 'sync-switch' in suites:
+        profile_switch_suite(exe,run)
+    if 'browser' in suites:
+        with fixture(exe) as s:
+            set_cache(s,True,False)
+            env={k:v for k,v in os.environ.items() if not k.startswith(('GH_','GITHUB_','KIRO_','CREDENTIAL_'))}
+            env.update(CACHE_FIXTURE_ORIGIN=s.origin,CACHE_FIXTURE_ADMIN=s.admin_password)
+            subprocess.run(['node',str(Path(__file__).with_name('test_cache_profile_ui.cjs'))],env=env,check=True,timeout=65)
+            for route in ROUTES:
+                run(('browser to wire',route),lambda: (check_wire(s,route,'text',None,True,zero=True),check_wire(s,route,'text',True,True)))
     if 'wire' in suites:
         with fixture(exe) as s: wire_suite(s,run)
     if 'sync-switch' in suites:

@@ -49,7 +49,7 @@ impl Usage {
             "prompt_tokens": input,
             "completion_tokens": self.output,
             "total_tokens": input.saturating_add(self.output),
-            "prompt_tokens_details": {"cached_tokens": self.read},
+            "prompt_tokens_details": {"cached_tokens": self.read, "cache_write_tokens": self.creation},
         })
     }
 
@@ -59,7 +59,7 @@ impl Usage {
             "input_tokens": input,
             "output_tokens": self.output,
             "total_tokens": input.saturating_add(self.output),
-            "input_tokens_details": {"cached_tokens": self.read},
+            "input_tokens_details": {"cached_tokens": self.read, "cache_write_tokens": self.creation},
         })
     }
 

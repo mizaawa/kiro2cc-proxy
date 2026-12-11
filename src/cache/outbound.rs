@@ -169,6 +169,10 @@ fn default_rules() -> Vec<OutboundCacheRule> {
     vec![OutboundCacheRule::default()]
 }
 
+fn default_simulate_cache() -> bool {
+    true
+}
+
 /// 缓存配置的可编辑内容（Admin 新建 / 修改请求体，不含 ID）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -178,6 +182,9 @@ pub struct OutboundCacheProfileInput {
     /// 非流式下游响应仅上报普通输入/输出，默认关闭
     #[serde(default)]
     pub zero_cache_on_non_stream: bool,
+    /// 是否用加权规则改写未被同步零缓存覆盖的请求；旧版配置缺省为 true。
+    #[serde(default = "default_simulate_cache")]
+    pub simulate_cache: bool,
     /// 配置的缓存膨胀比例（%），默认 100（不膨胀）
     #[serde(default = "default_inflation_percent")]
     pub inflation_percent: u32,
@@ -195,6 +202,9 @@ pub struct OutboundCacheProfile {
     pub name: String,
     #[serde(default)]
     pub zero_cache_on_non_stream: bool,
+    /// 是否用加权规则改写未被同步零缓存覆盖的请求；旧版配置缺省为 true。
+    #[serde(default = "default_simulate_cache")]
+    pub simulate_cache: bool,
     #[serde(default = "default_inflation_percent")]
     pub inflation_percent: u32,
     #[serde(default = "default_rules")]
@@ -299,6 +309,7 @@ impl OutboundCacheProfileInput {
         OutboundCacheProfile {
             id,
             name: self.name,
+            simulate_cache: self.simulate_cache,
             zero_cache_on_non_stream: self.zero_cache_on_non_stream,
             inflation_percent: self.inflation_percent,
             rules: self.rules,
@@ -318,7 +329,8 @@ impl OutboundCacheProfile {
 
     /// 两份配置的缓存结构是否相同（与名称、规则顺序无关）
     pub fn same_structure(&self, other: &Self) -> bool {
-        self.zero_cache_on_non_stream == other.zero_cache_on_non_stream
+        self.simulate_cache == other.simulate_cache
+            && self.zero_cache_on_non_stream == other.zero_cache_on_non_stream
             && structure_key(self.inflation_percent, &self.rules)
                 == structure_key(other.inflation_percent, &other.rules)
     }
@@ -327,8 +339,10 @@ impl OutboundCacheProfile {
     fn policy_for(&self, client_stream: bool) -> OutboundCachePolicy {
         if self.zero_cache_on_non_stream && !client_stream {
             OutboundCachePolicy::PlainInput
-        } else {
+        } else if self.simulate_cache {
             OutboundCachePolicy::Simulate(self.sample_plan())
+        } else {
+            OutboundCachePolicy::Passthrough
         }
     }
 
@@ -515,12 +529,12 @@ pub struct LegacyOutboundCacheConfig {
 
 impl LegacyOutboundCacheConfig {
     /// 把旧版配置转换成一份缓存配置。
-    /// 旧版主开关关闭、仅开启同步零缓存时，流式请求原本透传；新配置无法表达「流式透传」，
-    /// 因此只保留零缓存语义，流式请求改按规则模拟，调用方须在日志中提示。
+    /// 只开启同步零缓存时保留流式透传；两个开关都关闭时不绑定已有 Key，保留可选的规则配置。
     pub fn to_profile(&self) -> OutboundCacheProfile {
         OutboundCacheProfile {
             id: LEGACY_PROFILE_ID.to_string(),
             name: LEGACY_PROFILE_NAME.to_string(),
+            simulate_cache: self.enabled || !self.zero_cache_on_non_stream,
             zero_cache_on_non_stream: self.zero_cache_on_non_stream,
             inflation_percent: self.inflation_percent,
             rules: self.rules.clone(),
@@ -559,6 +573,7 @@ mod tests {
         OutboundCacheProfile {
             id: id.to_string(),
             name: name.to_string(),
+            simulate_cache: true,
             zero_cache_on_non_stream: false,
             inflation_percent: inflation,
             rules,
@@ -619,6 +634,7 @@ mod tests {
 
         let p = OutboundCacheProfileInput {
             name: "A".into(),
+            simulate_cache: true,
             zero_cache_on_non_stream: true,
             inflation_percent: 120,
             rules: vec![rule("50-90", "60", Some(150), 3)],
@@ -629,6 +645,7 @@ mod tests {
             serde_json::json!({
                 "id": "cp-1",
                 "name": "A",
+                "simulateCache": true,
                 "zeroCacheOnNonStream": true,
                 "inflationPercent": 120,
                 "rules": [{"readPercent": "50-90", "writePercent": "60", "inflationPercent": 150, "weight": 3}]

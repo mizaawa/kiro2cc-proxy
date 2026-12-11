@@ -239,6 +239,13 @@ export async function updateCacheProfile(id: string, input: CacheProfileInput): 
   return data
 }
 
+export type CacheSwitch = 'zeroCacheOnNonStream' | 'simulateCache'
+
+export async function setProfileSwitch(id: string, field: CacheSwitch, value: boolean): Promise<CacheProfile> {
+  const { data } = await api.patch<CacheProfile>(`/cache-profiles/${encodeURIComponent(id)}`, { [field]: value })
+  return data
+}
+
 // 删除缓存配置（选用它的 API Key 改回透传）
 export async function deleteCacheProfile(id: string): Promise<{ success: boolean; message: string }> {
   const { data } = await api.delete<{ success: boolean; message: string }>(`/cache-profiles/${encodeURIComponent(id)}`)

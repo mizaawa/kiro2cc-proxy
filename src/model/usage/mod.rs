@@ -47,6 +47,9 @@ pub struct UsageRecord {
     /// 缓存创建的输入 token 数（来自 meteringEvent，None 表示旧数据）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_creation_input_tokens: Option<i32>,
+    /// Client-visible cache split after display scaling. Diagnostics only; never feed this back into billing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound_cache: Option<crate::cache::PromptCacheUsage>,
     /// 5m ephemeral tier 的 cache_creation 拆分（默认 0，向后兼容）
     #[serde(default)]
     pub cache_creation_5m_input_tokens: i32,
@@ -102,6 +105,11 @@ impl UsageRecord {
 /// 漏设会与新数据混淆；thinking_token_count 的 None 容忍度更高（未产生思考）。
 #[derive(Debug, Clone, Default)]
 pub struct RecordOptions {
+    /// (ledger split, displayed split) from the same completed generation.
+    pub cache_details: Option<(
+        crate::cache::PromptCacheUsage,
+        crate::cache::PromptCacheUsage,
+    )>,
     pub credential_id: Option<u64>,
     pub client_ip: Option<String>,
     pub credits_used: Option<f64>,
@@ -439,6 +447,7 @@ impl UsageTracker {
         options: RecordOptions,
     ) {
         let RecordOptions {
+            cache_details,
             credential_id,
             client_ip,
             credits_used,
@@ -462,8 +471,11 @@ impl UsageTracker {
             credits_used,
             cache_read_input_tokens,
             cache_creation_input_tokens,
-            cache_creation_5m_input_tokens: 0,
-            cache_creation_1h_input_tokens: 0,
+            outbound_cache: cache_details.map(|(_, displayed)| displayed),
+            cache_creation_5m_input_tokens: cache_details
+                .map_or(0, |(raw, _)| raw.cache_creation_5m_input_tokens),
+            cache_creation_1h_input_tokens: cache_details
+                .map_or(0, |(raw, _)| raw.cache_creation_1h_input_tokens),
             created_at: Utc::now(),
             client_ip,
             effort,

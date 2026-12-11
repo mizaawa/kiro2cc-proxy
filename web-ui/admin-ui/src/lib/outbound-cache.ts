@@ -28,6 +28,7 @@ export interface RuleDraft {
 
 export interface OutboundDraft {
   name: string
+  simulateCache: boolean
   zeroCacheOnNonStream: boolean
   inflationPercent: string
   rules: RuleDraft[]
@@ -140,6 +141,7 @@ function normalizePercent(raw: string): string {
 export function draftToInput(draft: OutboundDraft): CacheProfileInput {
   return {
     name: draft.name.trim(),
+    simulateCache: draft.simulateCache ?? true,
     zeroCacheOnNonStream: draft.zeroCacheOnNonStream,
     inflationPercent: Number(draft.inflationPercent.trim()),
     rules: draft.rules.map<OutboundCacheRule>((r) => ({
@@ -155,6 +157,7 @@ export function draftToInput(draft: OutboundDraft): CacheProfileInput {
 export function profileToDraft(profile: CacheProfileInput, makeId: () => string): OutboundDraft {
   return {
     name: profile.name,
+    simulateCache: profile.simulateCache ?? true,
     zeroCacheOnNonStream: profile.zeroCacheOnNonStream,
     inflationPercent: String(profile.inflationPercent),
     rules: profile.rules.map((r) => ({
@@ -178,6 +181,7 @@ export function newProfileDraft(
   while (taken.has(`${namePrefix} ${n}`.toLowerCase())) n += 1
   return {
     name: `${namePrefix} ${n}`,
+    simulateCache: true,
     zeroCacheOnNonStream: false,
     inflationPercent: '100',
     rules: [defaultRuleDraft(makeId())],
@@ -189,7 +193,7 @@ export function isDraftDirty(draft: OutboundDraft, saved: CacheProfileInput | un
   if (!saved) return true
   if (hasErrors(validateDraft(draft))) return true
   const next = draftToInput(draft)
-  return next.name !== saved.name || next.zeroCacheOnNonStream !== saved.zeroCacheOnNonStream ||
+  return next.name !== saved.name || next.simulateCache !== (saved.simulateCache ?? true) || next.zeroCacheOnNonStream !== saved.zeroCacheOnNonStream ||
     next.inflationPercent !== saved.inflationPercent || next.rules.length !== saved.rules.length ||
     next.rules.some((r, i) => {
       const other = saved.rules[i]
@@ -207,7 +211,7 @@ function structureKey(input: CacheProfileInput): string {
   const rules = input.rules
     .map((r) => [range(r.readPercent), range(r.writePercent), r.inflationPercent ?? input.inflationPercent, r.weight].join('/'))
     .sort()
-  return `${input.zeroCacheOnNonStream ? 1 : 0}|${rules.join(',')}`
+  return `${input.simulateCache === false ? 0 : 1}|${input.zeroCacheOnNonStream ? 1 : 0}|${rules.join(',')}`
 }
 
 /** 找出与草稿缓存结构完全相同的其他配置（草稿须无校验错误）；`selfId` 为正在编辑的配置 */

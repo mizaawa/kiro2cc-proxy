@@ -30,6 +30,8 @@ import {
   getCacheProfiles,
   createCacheProfile,
   updateCacheProfile,
+  setProfileSwitch,
+  type CacheSwitch,
   deleteCacheProfile,
   getCliProtocol,
   setCliProtocol,
@@ -77,6 +79,7 @@ import type {
   UpdateApiKeyRequest,
   ApiKeyItem,
   CacheProfileInput,
+  CacheProfile,
   ModelItem,
   UiPreferences,
   UpdateUiPreferencesRequest,
@@ -358,6 +361,17 @@ export function useUpdateCacheProfile() {
   return useMutation({
     mutationFn: ({ id, input }: { id: string; input: CacheProfileInput }) => updateCacheProfile(id, input),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['cacheProfiles'] }),
+  })
+}
+
+export function useSetProfileSwitch() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: ({ id, field, value }: { id: string; field: CacheSwitch; value: boolean }) => setProfileSwitch(id, field, value),
+    onSuccess: (updated) => {
+      queryClient.setQueryData<CacheProfile[]>(['cacheProfiles'], (list) => list?.map((p) => p.id === updated.id ? updated : p))
+      return queryClient.invalidateQueries({ queryKey: ['cacheProfiles'] })
+    },
   })
 }
 

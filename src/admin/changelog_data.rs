@@ -69,6 +69,28 @@ const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub fn build_release_notes() -> Vec<ReleaseNote> {
     let mut notes = vec![
         ReleaseNote {
+            version: "3.7.1".to_string(),
+            is_latest: false,
+            groups: vec![fix_group(vec![
+                Bilingual::new(
+                    "修复缓存配置的同步零缓存开关只改草稿、未即时生效。已保存策略的模拟与同步零缓存开关现在各自立即生效，不覆盖未保存的规则或其他 Key。",
+                    "The simulation and non-streaming zero-cache switches now apply independently and immediately to saved profiles, without submitting draft rules or changing other keys.",
+                ),
+                Bilingual::new(
+                    "修复 OpenAI Chat / Responses 丢失出站缓存写入明细：现在在对应的输入详情里单报 cache_write_tokens，写入不算命中，也不重复计入总输入。",
+                    "Report cache_write_tokens in Chat and Responses input details for JSON and streaming usage. Writes are not hits and are counted only once in total input.",
+                ),
+                Bilingual::new(
+                    "请求明细分别显示账本缓存与实际出站读写。历史记录不倒推模拟值，计费与额度不变。",
+                    "Show ledger cache and the response cache split separately in request details. Historical records are not reconstructed; billing and quotas are unchanged.",
+                ),
+                Bilingual::new(
+                    "修复旧版仅开启同步零缓存时升级丢失策略：存量 Key 保持同步零读写、流式透传。请求开始后不受热切换影响。",
+                    "Preserve non-streaming zero cache and streaming passthrough when migrating legacy sync-only configurations. In-flight requests retain their original policy.",
+                ),
+            ])],
+        },
+        ReleaseNote {
             version: "3.7.0".to_string(),
             is_latest: false,
             groups: vec![

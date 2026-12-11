@@ -1135,6 +1135,15 @@ impl StreamContext {
             self.metering_usage,
             billed_output_tokens,
         );
+        let displayed = crate::anthropic::usage::displayed_cache(
+            outbound_usage(
+                self.outbound_cache_policy,
+                final_input_tokens,
+                raw,
+                "message_delta",
+            ),
+            &self.model,
+        );
         let tracked_cache_read = Some(tracked.cache_read_input_tokens);
         let report_cache_creation = Some(tracked.cache_creation_input_tokens);
 
@@ -1207,6 +1216,7 @@ impl StreamContext {
                     credits_used: self.metering_usage,
                     cache_read_input_tokens: tracked_cache_read,
                     cache_creation_input_tokens: report_cache_creation,
+                    cache_details: Some((tracked, displayed)),
                     effort: self.effort.clone(),
                     first_token_ms,
                     duration_ms,
@@ -1229,18 +1239,11 @@ impl StreamContext {
         if let Some(acc) = &self.cache_accounting {
             acc.commit();
         }
-        let usage = outbound_usage(
-            self.outbound_cache_policy,
-            final_input_tokens,
-            raw,
-            "message_delta",
-        );
         events.extend(self.state_manager.generate_final_events(
-            usage,
+            displayed,
             reported_output_tokens,
             self.context_usage_percentage,
             self.metering_usage,
-            &self.model,
         ));
 
         events

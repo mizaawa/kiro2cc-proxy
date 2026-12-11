@@ -129,6 +129,9 @@ jobs:
     needs: [version, build]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Download digests
         uses: actions/download-artifact@v4
         with:
@@ -166,3 +169,16 @@ jobs:
           IMAGE_REF: ghcr.io/${{ env.IMAGE_OWNER }}/kiro2cc-proxy
           VERSION: ${{ needs.version.outputs.version }}
         run: docker buildx imagetools inspect "$IMAGE_REF:$VERSION"
+
+      - name: Verify public Compose pull and release binary
+        if: startsWith(github.ref, 'refs/tags/v') && needs.version.outputs.version == github.ref_name
+        env:
+          IMAGE_TAG: ${{ needs.version.outputs.version }}
+        run: |
+          # Publishing credentials must not mask a private package or a missing public tag.
+          export DOCKER_CONFIG="$(mktemp -d)"
+          image="ghcr.io/$IMAGE_OWNER/kiro2cc-proxy:$IMAGE_TAG"
+          docker compose pull kiro2cc-proxy
+          actual=$(docker run --rm --network none --entrypoint /app/kiro2cc-proxy "$image" --version)
+          test "$actual" = "kiro2cc-proxy ${IMAGE_TAG#v}"
+          docker pull --platform linux/arm64 "$image"

@@ -41,13 +41,14 @@ fn responses(compaction: bool) -> ResponsesStreamConverter {
 #[tokio::test]
 async fn split_cumulative_usage_survives_both_openai_wire_formats() {
     let start = json!({"input_tokens":20, "cache_creation_input_tokens":30, "cache_read_input_tokens":50, "output_tokens":1});
-    for (last, reason, input, read, out) in [
-        (json!({"output_tokens":7}), "end_turn", 100, 50, 7),
+    for (last, reason, input, read, write, out) in [
+        (json!({"output_tokens":7}), "end_turn", 100, 50, 30, 7),
         (
             json!({"input_tokens":null,"cache_read_input_tokens":0,"output_tokens":0}),
             "max_tokens",
             50,
             0,
+            30,
             0,
         ),
         (
@@ -55,6 +56,7 @@ async fn split_cumulative_usage_survives_both_openai_wire_formats() {
             "tool_use",
             20,
             10,
+            8,
             3,
         ),
     ] {
@@ -75,7 +77,7 @@ async fn split_cumulative_usage_survives_both_openai_wire_formats() {
         assert_eq!(usage_chunk["choices"], json!([]));
         assert_eq!(
             usage_chunk["usage"],
-            json!({"prompt_tokens":input,"completion_tokens":out,"total_tokens":input+out,"prompt_tokens_details":{"cached_tokens":read}})
+            json!({"prompt_tokens":input,"completion_tokens":out,"total_tokens":input+out,"prompt_tokens_details":{"cached_tokens":read,"cache_write_tokens":write}})
         );
 
         let resp = frames(&wire(&events, Box::new(responses(false))).await);
@@ -95,7 +97,7 @@ async fn split_cumulative_usage_survives_both_openai_wire_formats() {
         );
         assert_eq!(
             end["response"]["usage"],
-            json!({"input_tokens":input,"output_tokens":out,"total_tokens":input+out,"input_tokens_details":{"cached_tokens":read}})
+            json!({"input_tokens":input,"output_tokens":out,"total_tokens":input+out,"input_tokens_details":{"cached_tokens":read,"cache_write_tokens":write}})
         );
     }
 }
@@ -176,7 +178,7 @@ fn nonstream_rewrite_reaches_chat_responses_and_compaction_once() {
         let chat = chat_response::convert_non_stream(&message, model);
         assert_eq!(
             chat["usage"],
-            json!({"prompt_tokens":input,"completion_tokens":7,"total_tokens":input+7,"prompt_tokens_details":{"cached_tokens":cached}})
+            json!({"prompt_tokens":input,"completion_tokens":7,"total_tokens":input+7,"prompt_tokens_details":{"cached_tokens":cached,"cache_write_tokens":scale(expected_write)}})
         );
         for resp in [
             responses_response::convert_non_stream(
@@ -194,7 +196,7 @@ fn nonstream_rewrite_reaches_chat_responses_and_compaction_once() {
         ] {
             assert_eq!(
                 resp["usage"],
-                json!({"input_tokens":input,"output_tokens":7,"total_tokens":input+7,"input_tokens_details":{"cached_tokens":cached}})
+                json!({"input_tokens":input,"output_tokens":7,"total_tokens":input+7,"input_tokens_details":{"cached_tokens":cached,"cache_write_tokens":scale(expected_write)}})
             );
         }
     }

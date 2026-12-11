@@ -480,6 +480,7 @@ impl UsageTracker {
                     estimated_cost: r.estimated_cost,
                     credits_used: r.credits_used,
                     credits_saved,
+                    outbound_cache: r.outbound_cache,
                     cache_read_input_tokens: r.cache_read_input_tokens,
                     cache_creation_input_tokens: r.cache_creation_input_tokens,
                     created_at: r.created_at,

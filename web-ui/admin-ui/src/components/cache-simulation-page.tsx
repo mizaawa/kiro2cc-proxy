@@ -13,6 +13,7 @@ import {
   useCreateCacheProfile,
   useDeleteCacheProfile,
   useUpdateCacheProfile,
+  useSetProfileSwitch,
 } from '@/hooks/use-credentials'
 import { toast } from '@/lib/toast'
 import { extractErrorMessage } from '@/lib/utils'
@@ -35,6 +36,7 @@ import {
   type OutboundDraft,
   type RuleDraft,
 } from '@/lib/outbound-cache'
+import type { CacheSwitch } from '@/api/credentials'
 import type { CacheProfile } from '@/types/api'
 
 /** 规则表格列：序号 / 缓存读取 / 相对缓存写入 / 缓存膨胀 / 权重 / 概率 / 操作 */
@@ -62,7 +64,8 @@ export function CacheSimulationPage() {
   const { mutate: createProfile, isPending: isCreating } = useCreateCacheProfile()
   const { mutate: updateProfile, isPending: isUpdating } = useUpdateCacheProfile()
   const { mutate: removeProfile, isPending: isDeleting } = useDeleteCacheProfile()
-  const isSaving = isCreating || isUpdating || isDeleting
+  const { mutate: setSwitch, isPending: isSwitching } = useSetProfileSwitch()
+  const isSaving = isCreating || isUpdating || isDeleting || isSwitching
 
   /** 当前选中的配置 ID；NEW_ID 表示正在新建；null 表示还未选（数据到达后默认选第一份） */
   const [selectedId, setSelectedId] = useState<string | null>(null)
@@ -106,7 +109,7 @@ export function CacheSimulationPage() {
   const confirmLeave = async () => !dirty || (await confirmDialog(t('outboundCache.confirmLeave')))
 
   const select = async (id: string) => {
-    if (id === selectedId) return
+    if (isSaving || id === selectedId) return
     if (!(await confirmLeave())) return
     setSelectedId(id)
     setTouched(false)
@@ -137,6 +140,22 @@ export function CacheSimulationPage() {
     setTouched(false)
   }
 
+  const toggleSwitch = (field: CacheSwitch) => {
+    if (!draft || unavailable) return
+    if (isNew) {
+      update({ ...draft, [field]: !draft[field] })
+    } else if (saved) {
+      setSwitch({ id: saved.id, field, value: !saved[field] }, {
+        onSuccess: (p) => {
+          // Keep unrelated (even invalid) edits. Only the acknowledged switch is live.
+          setDraft((d) => d && { ...d, simulateCache: p.simulateCache, zeroCacheOnNonStream: p.zeroCacheOnNonStream })
+          toast.success(t('outboundCache.saved'))
+        },
+        onError: (e) => toast.error(extractErrorMessage(e)),
+      })
+    }
+  }
+
   const submit = () => {
     if (!draft) return
     if (invalid) {
@@ -147,7 +166,7 @@ export function CacheSimulationPage() {
       toast.error(t('outboundCache.duplicateStructure', { name: duplicate.name }))
       return
     }
-    const input = draftToInput(draft)
+    const input = draftToInput(saved ? { ...draft, simulateCache: saved.simulateCache, zeroCacheOnNonStream: saved.zeroCacheOnNonStream } : draft)
     const onError = (e: unknown) => toast.error(extractErrorMessage(e))
     if (isNew) {
       createProfile(input, {
@@ -355,12 +374,16 @@ export function CacheSimulationPage() {
                 {errors.inflationPercent && <p className={FIELD_ERR}>{errText(errors.inflationPercent)}</p>}
               </div>
             </Row>
-            <Row label={t('outboundCache.zeroCacheOnNonStream')} desc={t('outboundCache.zeroCacheOnNonStreamDesc')}>
+            <Row label={t('outboundCache.simulate')} desc={t(isNew ? 'outboundCache.simulateDraftDesc' : 'outboundCache.simulateDesc')}>
+              <Sw label={t('outboundCache.simulate')} on={saved?.simulateCache ?? draft.simulateCache} disabled={locked}
+                onToggle={() => toggleSwitch('simulateCache')} />
+            </Row>
+            <Row label={t('outboundCache.zeroCacheOnNonStream')} desc={t(isNew ? 'outboundCache.zeroDraftDesc' : 'outboundCache.zeroCacheOnNonStreamDesc')}>
               <Sw
                 label={t('outboundCache.zeroCacheOnNonStream')}
-                on={draft.zeroCacheOnNonStream}
+                on={saved?.zeroCacheOnNonStream ?? draft.zeroCacheOnNonStream}
                 disabled={locked}
-                onToggle={() => update({ ...draft, zeroCacheOnNonStream: !draft.zeroCacheOnNonStream })}
+                onToggle={() => toggleSwitch('zeroCacheOnNonStream')}
               />
             </Row>
           </Section>

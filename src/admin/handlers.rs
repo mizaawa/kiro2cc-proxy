@@ -627,14 +627,41 @@ pub async fn update_cache_profile(
         Ok(input) => input,
         Err(resp) => return resp,
     };
+    change_cache_profile(&state, &id, |slot| *slot = input.into_profile(id.clone()))
+}
+
+/// A switch click must not submit stale rules (or an unrelated, invalid editor draft).
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub enum CacheProfileSwitch {
+    ZeroCacheOnNonStream(bool),
+    SimulateCache(bool),
+}
+
+pub async fn patch_cache_profile(
+    State(state): State<AdminState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(switch): Json<CacheProfileSwitch>,
+) -> Response {
+    change_cache_profile(&state, &id, |slot| match switch {
+        CacheProfileSwitch::ZeroCacheOnNonStream(value) => slot.zero_cache_on_non_stream = value,
+        CacheProfileSwitch::SimulateCache(value) => slot.simulate_cache = value,
+    })
+}
+
+fn change_cache_profile(
+    state: &AdminState,
+    id: &str,
+    change: impl FnOnce(&mut crate::cache::outbound::OutboundCacheProfile),
+) -> Response {
     let _guard = state.persist_lock.lock();
     let mut profiles = crate::cache::outbound::outbound_cache_profiles();
     let Some(slot) = profiles.iter_mut().find(|p| p.id == id) else {
-        return cache_profile_not_found(&id);
+        return cache_profile_not_found(id);
     };
-    *slot = input.into_profile(id.clone());
+    change(slot);
     let profile = slot.clone();
-    if let Err(resp) = commit_cache_profiles(&state, profiles) {
+    if let Err(resp) = commit_cache_profiles(state, profiles) {
         return resp;
     }
     tracing::info!(
@@ -647,7 +674,7 @@ pub async fn update_cache_profile(
     let key_count = state.api_key_manager.as_ref().map_or(0, |m| {
         m.list()
             .iter()
-            .filter(|k| k.cache_profile_id.as_deref() == Some(id.as_str()))
+            .filter(|k| k.cache_profile_id.as_deref() == Some(id))
             .count()
     });
     Json(super::types::CacheProfileItem { profile, key_count }).into_response()
@@ -709,8 +736,8 @@ fn persist_cache_profiles(
 ///
 /// - config.json 已有 `outboundCacheProfiles`：去掉不合法或重复的条目后直接使用。
 /// - 只有 3.6.13 及更早的全局 `outboundCacheSimulation`：迁移为一份固定 ID 的「默认配置」。
-///   旧版主开关开启时，所有尚未选择缓存策略的 API Key 选用该配置，保持原有上报口径；
-///   主开关关闭时不改任何 Key（保持透传），规则仍保留在配置里。迁移前先备份 config.json，
+///   任一旧开关开启时给未绑定的存量 Key 绑定默认配置；仅同步零缓存开启时 SSE 仍透传。
+///   两个开关都关闭时不改任何 Key。迁移前先备份 config.json，
 ///   写回时删除旧键。中途失败下次启动会重跑：配置 ID 固定，Key 只补未选择的，结果一致。
 pub fn load_outbound_cache_profiles(
     config_path: &std::path::Path,
@@ -753,7 +780,7 @@ pub fn load_outbound_cache_profiles(
         }
     }
 
-    if legacy.enabled {
+    if legacy.enabled || legacy.zero_cache_on_non_stream {
         match api_keys.map(|m| m.assign_cache_profile_to_unset(&profiles[0].id)) {
             Some(Ok(n)) => tracing::info!(
                 "旧版全局缓存模拟已迁移为「{}」，{} 个 API Key 已选用该配置",
@@ -771,12 +798,6 @@ pub fn load_outbound_cache_profiles(
             "旧版全局缓存模拟已迁移为「{}」；原主开关为关闭，API Key 保持透传",
             profiles[0].name
         );
-        if legacy.zero_cache_on_non_stream {
-            tracing::warn!(
-                "旧版「同步请求不计缓存」开关已随「{}」保留，但不再全局生效；需要时在 API Key 的缓存策略中选用该配置",
-                profiles[0].name
-            );
-        }
     }
     if let Err(e) = persist_cache_profiles(config_path, &profiles) {
         tracing::error!("写回迁移后的缓存配置失败，下次启动重试: {}", e);
@@ -1301,6 +1322,7 @@ mod tests {
         crate::cache::outbound::OutboundCacheProfile {
             id: id.to_string(),
             name: name.to_string(),
+            simulate_cache: true,
             zero_cache_on_non_stream: false,
             inflation_percent: 100,
             rules: vec![Default::default()],
@@ -1403,7 +1425,7 @@ mod tests {
     }
 
     #[test]
-    fn test_load_profiles_disabled_legacy_keeps_keys_passthrough() {
+    fn test_load_profiles_legacy_sync_only_keeps_streams_passthrough() {
         let body =
             r#"{"outboundCacheSimulation": {"enabled": false, "zeroCacheOnNonStream": true}}"#;
         let (dir, path) = temp_config(body);
@@ -1419,7 +1441,8 @@ mod tests {
         );
         assert_eq!(loaded.len(), 1);
         assert!(loaded[0].zero_cache_on_non_stream);
-        assert_eq!(keys.list()[0].cache_profile_id, None);
+        assert!(!loaded[0].simulate_cache);
+        assert_eq!(keys.list()[0].cache_profile_id.as_deref(), Some("default"));
         assert!(read_json(&path).get("outboundCacheSimulation").is_none());
 
         // 没有任何缓存配置的新部署：空列表，不写文件

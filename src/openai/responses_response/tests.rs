@@ -675,7 +675,7 @@ mod tests {
             out["usage"],
             json!({
                 "input_tokens": 12, "output_tokens": 3, "total_tokens": 15,
-                "input_tokens_details": {"cached_tokens": 0},
+                "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
             })
         );
     }
@@ -828,7 +828,7 @@ mod tests {
             out["usage"],
             json!({
                 "input_tokens": 1000, "output_tokens": 7, "total_tokens": 1007,
-                "input_tokens_details": {"cached_tokens": 600},
+                "input_tokens_details": {"cached_tokens": 600, "cache_write_tokens": 300},
             })
         );
     }
@@ -842,7 +842,7 @@ mod tests {
             out["usage"],
             json!({
                 "input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
-                "input_tokens_details": {"cached_tokens": 0},
+                "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
             })
         );
     }

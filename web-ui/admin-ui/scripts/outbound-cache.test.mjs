@@ -30,11 +30,12 @@ const rule = (readPercent, writePercent, inflationPercent, weight, id = 'r') => 
   inflationPercent,
   weight,
 })
-const draftOf = (name, rules, extra = {}) => ({ name, zeroCacheOnNonStream: false, inflationPercent: '100', rules, ...extra })
+const draftOf = (name, rules, extra = {}) => ({ name, simulateCache: true, zeroCacheOnNonStream: false, inflationPercent: '100', rules, ...extra })
 const saved = (id, name, rules, extra = {}) => ({
   id,
   name,
   keyCount: 0,
+  simulateCache: true,
   zeroCacheOnNonStream: false,
   inflationPercent: 100,
   rules,
@@ -100,6 +101,7 @@ test('草稿与请求体互转：名称去空白，空膨胀转 null，90-90 收
   const input = draftToInput(draft)
   assert.deepEqual(input, {
     name: '稳定',
+    simulateCache: true,
     zeroCacheOnNonStream: true,
     inflationPercent: 120,
     rules: [{ readPercent: '50-90', writePercent: '70', inflationPercent: null, weight: 3 }],
@@ -110,6 +112,7 @@ test('草稿与请求体互转：名称去空白，空膨胀转 null，90-90 收
   assert.equal(isDraftDirty({ ...back, inflationPercent: '130' }, input), true)
   assert.equal(isDraftDirty({ ...back, name: '别名' }, input), true)
   assert.equal(isDraftDirty({ ...back, zeroCacheOnNonStream: false }, input), true)
+  assert.equal(isDraftDirty({ ...back, simulateCache: false }, input), true)
   // 未保存的新配置始终视为有修改
   assert.equal(isDraftDirty(back, undefined), true)
 })
@@ -135,6 +138,7 @@ test('缓存结构重复检测与后端一致：与规则顺序、膨胀写在�
   assert.equal(findDuplicateStructure(same, profiles, undefined)?.id, 'a')
   // 编辑 Alpha 自己时不算重复
   assert.equal(findDuplicateStructure(same, profiles, 'a'), undefined)
+  assert.equal(findDuplicateStructure({ ...same, simulateCache: false }, profiles, undefined), undefined)
   assert.equal(findDuplicateStructure({ ...same, zeroCacheOnNonStream: true }, profiles, undefined), undefined)
   assert.equal(findDuplicateStructure({ ...same, inflationPercent: '120' }, profiles, undefined), undefined)
 })
@@ -149,7 +153,7 @@ test('列表摘要显示读写范围的并集', () => {
 
 test('页面与缓存策略用到的 i18n key 在中英文件中都存在且结构一致', () => {
   const keys = ['title', 'capProfiles', 'newProfile', 'newProfileName', 'emptyTitle', 'emptyDesc', 'name', 'inflation',
-    'zeroCacheOnNonStream', 'zeroCacheOnNonStreamDesc', 'addRule', 'colRead', 'colWrite', 'colInflation', 'colWeight',
+    'zeroCacheOnNonStream', 'zeroCacheOnNonStreamDesc', 'simulate', 'simulateDesc', 'zeroDraftDesc', 'addRule', 'colRead', 'colWrite', 'colInflation', 'colWeight',
     'removeRule', 'confirmDelete', 'confirmDeleteInUse', 'confirmLeave', 'duplicateStructure', 'keyCount_one',
     'keyCount_other', 'keyCountZero', 'summary', 'unsavedBadge', 'deleteProfile', 'discardNew']
   const errs = ['required', 'int', 'percentMax', 'rangeOrder', 'inflationMax', 'weightMin', 'weightMax', 'nameRequired',

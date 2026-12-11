@@ -341,6 +341,8 @@ export interface UsageRecord {
   creditsSaved?: number
   cacheReadInputTokens?: number
   cacheCreationInputTokens?: number
+  /** Actual generated response split; absent on legacy or unsuccessful records. */
+  outboundCache?: { inputTokens: number; cacheReadInputTokens: number; cacheCreationInputTokens: number; cacheCreation5mInputTokens: number; cacheCreation1hInputTokens: number }
   createdAt: string
   credentialId?: number
   credentialLabel?: string
@@ -553,6 +555,7 @@ export interface OutboundCacheRule {
 /** 缓存配置的可编辑内容（POST /cache-profiles、PUT /cache-profiles/{id} 请求体） */
 export interface CacheProfileInput {
   name: string
+  simulateCache: boolean
   zeroCacheOnNonStream: boolean
   inflationPercent: number
   rules: OutboundCacheRule[]

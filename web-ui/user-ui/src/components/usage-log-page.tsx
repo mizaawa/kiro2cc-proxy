@@ -281,7 +281,7 @@ export function UsageLogPage({ onBack }: UsageLogPageProps) {
                               </td>
                               <td className={CELL}>
                                 <div className="space-y-0.5 text-left text-[11.5px] text-ink-2">
-                                  <div>输入 Tokens：<span className="font-mono tabular-nums">{formatTokens(Math.max(0, r.inputTokens - (r.cacheReadInputTokens ?? 0)))}</span></div>
+                                  <div>输入 Tokens：<span className="font-mono tabular-nums">{formatTokens(Math.max(0, r.inputTokens - (r.cacheReadInputTokens ?? 0) - (r.cacheCreationInputTokens ?? 0)))}</span></div>
                                   <div className={(r.thinkingTokenCount ?? 0) > 0 ? 'flex items-center gap-2' : undefined}>
                                     <div>输出 Tokens：<span className="font-mono tabular-nums">{formatTokens(r.outputTokens)}</span></div>
                                     {r.thinkingTokenCount != null && r.thinkingTokenCount > 0 && (
@@ -292,7 +292,9 @@ export function UsageLogPage({ onBack }: UsageLogPageProps) {
                                       </div>
                                     )}
                                   </div>
-                                  <div className="text-ok">缓存读取：<span className="font-mono tabular-nums">{formatTokens(r.cacheReadInputTokens ?? 0)}</span></div>
+                                  <div className="text-ok">账本缓存读取：<span className="font-mono tabular-nums">{formatTokens(r.cacheReadInputTokens ?? 0)}</span></div>
+                                  <div>账本缓存写入：{formatTokens(r.cacheCreationInputTokens ?? 0)}</div>
+                                  {r.outboundCache && <div className="text-brand">出站缓存：读 {formatTokens(r.outboundCache.cacheReadInputTokens)} · 写 {formatTokens(r.outboundCache.cacheCreationInputTokens)}</div>}
                                   <div className="font-medium text-ink">输入总计：<span className="font-mono tabular-nums">{formatTokens(r.inputTokens)}</span></div>
                                 </div>
                               </td>

@@ -79,7 +79,8 @@ fn sample_triangular_ratio(min: f64, max: f64, peak: f64) -> f64 {
 /// 模拟出的 Anthropic prompt cache usage 字段。
 ///
 /// 不变性：`cache_creation_5m_input_tokens + cache_creation_1h_input_tokens == cache_creation_input_tokens`
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PromptCacheUsage {
     pub input_tokens: i32,
     pub cache_creation_input_tokens: i32,

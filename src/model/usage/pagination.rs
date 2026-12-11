@@ -73,6 +73,7 @@ impl UsageTracker {
                     estimated_cost: r.estimated_cost,
                     credits_used: r.credits_used,
                     credits_saved,
+                    outbound_cache: r.outbound_cache,
                     cache_read_input_tokens: r.cache_read_input_tokens,
                     cache_creation_input_tokens: r.cache_creation_input_tokens,
                     created_at: r.created_at,
@@ -126,6 +127,8 @@ pub struct UsageRecordItem {
     /// 缓存命中的输入 token 数
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_read_input_tokens: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outbound_cache: Option<crate::cache::PromptCacheUsage>,
     /// 缓存创建的输入 token 数
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_creation_input_tokens: Option<i32>,
@@ -233,6 +236,7 @@ impl UsageTracker {
                     estimated_cost: r.estimated_cost,
                     credits_used: r.credits_used,
                     credits_saved,
+                    outbound_cache: r.outbound_cache,
                     cache_read_input_tokens: r.cache_read_input_tokens,
                     cache_creation_input_tokens: r.cache_creation_input_tokens,
                     created_at: r.created_at,

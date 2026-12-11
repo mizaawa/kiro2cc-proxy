@@ -306,7 +306,7 @@ export function UsageLogTable({
                     <span>
                       {t('common.inputTokensLabel')}
                       <span className="font-mono tabular-nums">
-                        {formatTokenCount(Math.max(0, record.inputTokens - (record.cacheReadInputTokens ?? 0)))}
+                        {formatTokenCount(Math.max(0, record.inputTokens - (record.cacheReadInputTokens ?? 0) - (record.cacheCreationInputTokens ?? 0)))}
                       </span>
                     </span>
                     <span className={(record.thinkingTokenCount ?? 0) > 0 ? 'flex items-center gap-1.5' : undefined}>
@@ -326,7 +326,7 @@ export function UsageLogTable({
                       )}
                     </span>
                     <span className="text-ok">
-                      {t('common.cacheReadLabel')}
+                      {t('common.ledgerCacheRead')}
                       <span className="font-mono tabular-nums">
                         {formatTokenCount(record.cacheReadInputTokens ?? 0)}
                       </span>
@@ -340,6 +340,11 @@ export function UsageLogTable({
                         </span>
                       )}
                     </span>
+                    <span>{t('common.ledgerCacheWrite')}{formatTokenCount(record.cacheCreationInputTokens ?? 0)}</span>
+                    {record.outboundCache && <span className="text-brand">{t('common.outboundCacheSplit', {
+                      read: formatTokenCount(record.outboundCache.cacheReadInputTokens),
+                      write: formatTokenCount(record.outboundCache.cacheCreationInputTokens),
+                    })}</span>}
                     <span className="font-medium text-ink">
                       {t('common.totalInputLabel')}
                       <span className="font-mono tabular-nums">{formatTokenCount(record.inputTokens)}</span>

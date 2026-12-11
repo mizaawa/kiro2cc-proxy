@@ -54,6 +54,8 @@ pub async fn create_api_key(
         let error = AdminErrorResponse::internal_error("API Key 管理未启用");
         return (StatusCode::SERVICE_UNAVAILABLE, Json(error)).into_response();
     };
+    // Serialize profile binding with profile deletion and reference cleanup.
+    let _guard = state.persist_lock.lock();
     let cache_profile_id = match normalize_cache_profile_id(payload.cache_profile_id) {
         Ok(id) => id,
         Err(resp) => return resp,
@@ -87,6 +89,8 @@ pub async fn update_api_key(
         let error = AdminErrorResponse::internal_error("API Key 管理未启用");
         return (StatusCode::SERVICE_UNAVAILABLE, Json(error)).into_response();
     };
+    // Serialize profile binding with profile deletion and reference cleanup.
+    let _guard = state.persist_lock.lock();
     let cache_profile_id = match payload.cache_profile_id {
         Some(choice) => match normalize_cache_profile_id(choice) {
             Ok(id) => Some(id),
@@ -768,6 +772,7 @@ mod tests {
             cache_creation_input_tokens: None,
             cache_creation_5m_input_tokens: 0,
             cache_creation_1h_input_tokens: 0,
+            outbound_cache: None,
             created_at,
             client_ip: None,
             effort: None,
@@ -1113,6 +1118,7 @@ mod tests {
                 cache_creation_input_tokens: None,
                 cache_creation_5m_input_tokens: 0,
                 cache_creation_1h_input_tokens: 0,
+                outbound_cache: None,
                 created_at: utc_at(at),
                 client_ip: None,
                 effort: None,

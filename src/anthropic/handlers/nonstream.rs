@@ -229,6 +229,7 @@ pub(crate) fn non_stream_bridge_step(
 }
 
 /// JSON and streaming responses share the same outbound split, display scaling and TTL fields.
+#[cfg(test)]
 pub(crate) fn client_usage_json(
     policy: OutboundCachePolicy,
     total: i32,
@@ -784,6 +785,16 @@ pub(crate) async fn handle_non_stream_request(
         final_usage
     };
 
+    let displayed = crate::anthropic::usage::displayed_cache(
+        crate::anthropic::usage::outbound_usage(
+            outbound_policy,
+            final_input_tokens,
+            client_usage,
+            "json",
+        ),
+        model,
+    );
+
     // 流结束后写入指纹表（仅当 credential_id 确定）
     if let (Some(tracker), Some(profile)) = (fp_tracker.as_ref(), fp_profile.clone()) {
         let account_id = credential_id.to_string();
@@ -818,6 +829,7 @@ pub(crate) async fn handle_non_stream_request(
                 credits_used: metering_usage,
                 cache_read_input_tokens: Some(report_cache_read),
                 cache_creation_input_tokens: Some(report_cache_creation),
+                cache_details: Some((final_usage, displayed)),
                 effort: effort.clone(),
                 first_token_ms: None,
                 duration_ms: Some(request_started_at.elapsed().as_millis() as u64),
@@ -846,7 +858,7 @@ pub(crate) async fn handle_non_stream_request(
         // content 构建前已分离 thinking，且 estimate_output_tokens 只累加 text 与
         // tool_use.input（thinking 块的字段名是 "thinking"，不参与统计），
         // 因此 output_tokens 就是可见输出，直接上报真值，不再套 min(380) 上限。
-        "usage": client_usage_json(outbound_policy, final_input_tokens, client_usage, model, output_tokens)
+        "usage": crate::anthropic::usage::encode_displayed(displayed, output_tokens)
     });
 
     (StatusCode::OK, Json(response_body)).into_response()

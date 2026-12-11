@@ -42,12 +42,18 @@ pub(super) fn outbound_usage(
 
 /// Scale the total once: rounding individual buckets could increase the total and make 5m + 1h > creation.
 pub(super) fn usage_json(cache: PromptCacheUsage, model: &str, output: i32) -> Value {
-    let total = super::stream::scale_for_client(cache.total_input_tokens(), model);
-    scaled_usage_json(cache, total, output)
+    encode_displayed(displayed_cache(cache, model), output)
 }
 
-fn scaled_usage_json(cache: PromptCacheUsage, total: i32, output: i32) -> Value {
-    let u = cache.scale_to(total);
+pub(super) fn displayed_cache(cache: PromptCacheUsage, model: &str) -> PromptCacheUsage {
+    cache.scale_to(super::stream::scale_for_client(
+        cache.total_input_tokens(),
+        model,
+    ))
+}
+
+/// The same scaled split is written to the response and the optional diagnostics snapshot.
+pub(super) fn encode_displayed(u: PromptCacheUsage, output: i32) -> Value {
     json!({
         "input_tokens": u.input_tokens,
         "output_tokens": output,
@@ -90,7 +96,7 @@ mod tests {
             assert_eq!(u.cache_creation_1h_input_tokens, 150);
             for passthrough in [true, false] {
                 let scaled = crate::anthropic::stream::scale_for_client_with(1000, passthrough);
-                let j = scaled_usage_json(u, scaled, 3);
+                let j = encode_displayed(u.scale_to(scaled), 3);
                 let w = j["cache_creation_input_tokens"].as_i64().unwrap();
                 assert_eq!(j["cache_creation"]["ephemeral_5m_input_tokens"], 0, "{j}");
                 assert_eq!(
@@ -119,7 +125,7 @@ mod tests {
         let plain = outbound_usage(OutboundCachePolicy::PlainInput, total, raw, "json");
         for passthrough in [true, false] {
             let scaled = crate::anthropic::stream::scale_for_client_with(total, passthrough);
-            let u = scaled_usage_json(plain, scaled, 7);
+            let u = encode_displayed(plain.scale_to(scaled), 7);
             assert_eq!(u["input_tokens"], scaled);
             assert_eq!(u["output_tokens"], 7);
             assert_eq!(u["cache_read_input_tokens"], 0);
@@ -141,7 +147,7 @@ mod tests {
         for mode in [false, true] {
             let total =
                 crate::anthropic::stream::scale_for_client_with(raw.total_input_tokens(), mode);
-            let u = scaled_usage_json(raw, total, 7);
+            let u = encode_displayed(raw.scale_to(total), 7);
             let n = |key: &str| u[key].as_i64().unwrap();
             assert_eq!(
                 n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens"),

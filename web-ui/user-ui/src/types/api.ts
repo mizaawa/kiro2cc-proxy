@@ -48,6 +48,8 @@ export interface UsageRecordItem {
   creditsSaved?: number
   cacheReadInputTokens?: number
   cacheCreationInputTokens?: number
+  /** Actual generated response split; absent on legacy or unsuccessful records. */
+  outboundCache?: { inputTokens: number; cacheReadInputTokens: number; cacheCreationInputTokens: number; cacheCreation5mInputTokens: number; cacheCreation1hInputTokens: number }
   createdAt: string
   clientIp?: string
   credentialLabel?: string

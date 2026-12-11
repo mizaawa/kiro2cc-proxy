@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use serde_json::json;
 
 use super::calib::NEAR_EMPTY_OUTPUT_THRESHOLD;
-use crate::anthropic::usage::usage_json;
+use crate::anthropic::usage::encode_displayed;
 use crate::cache::PromptCacheUsage;
 
 /// SSE 事件
@@ -251,7 +251,6 @@ impl SseStateManager {
         output_tokens: i32,
         context_usage_percentage: Option<f64>,
         credits_used: Option<f64>,
-        model: &str,
     ) -> Vec<SseEvent> {
         let mut events = Vec::new();
 
@@ -345,7 +344,7 @@ impl SseStateManager {
                 }
             }
 
-            let mut usage = usage_json(cache, model, output_tokens);
+            let mut usage = encode_displayed(cache, output_tokens);
             if let Some(p) = context_usage_percentage {
                 usage["contextUsagePercentage"] = json!(p);
             }
