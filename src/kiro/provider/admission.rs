@@ -75,10 +75,12 @@ pub(super) async fn admit(mut response: Response) -> anyhow::Result<Response> {
             );
             break;
         };
-        decoder.feed(&chunk)?;
         metadata_bytes += chunk.len();
-        prefix.push(Ok::<Bytes, reqwest::Error>(chunk));
-        for frame in decoder.decode_iter() {
+        // 整块原样留给下游重放（Bytes clone 只增引用计数）
+        prefix.push(Ok::<Bytes, reqwest::Error>(chunk.clone()));
+        // decode_chunk 惰性逐帧产出：首个正文帧即结束准入，其后的损坏帧交给下游流处理器报错，
+        // 不能在这里提前解码整块，否则已有正文的请求会被误判为准入失败
+        for frame in decoder.decode_chunk(&chunk) {
             let event = Event::from_frame(frame?)?;
             if let Some((status, body)) = KiroProvider::event_failure(&event) {
                 let mut rejected = http::Response::new(Body::from(body.to_owned()));

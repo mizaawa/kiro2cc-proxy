@@ -7,13 +7,14 @@ use crate::cache::outbound::OutboundCachePolicy;
 use crate::kiro::model::events::{Event, MeteredCache, ReasoningContentEvent};
 use crate::kiro::model::requests::conversation::ConversationState;
 use crate::kiro::parser::decoder::EventStreamDecoder;
+use crate::kiro::parser::error::ParseError;
 use crate::token;
 use axum::{
     http::StatusCode,
     response::{IntoResponse, Json, Response},
 };
 use serde_json::json;
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use uuid::Uuid;
 
 use super::super::websearch;
@@ -256,6 +257,82 @@ fn fail_round(
     map_provider_error_with_context(err, model, input_tokens)
 }
 
+/// 一轮中的所有工具和帧均已闭合后，调用方才可派发下一轮搜索或提交记账。
+///
+/// 终止帧（error / exception，长度上限除外）先交给 `on_event`，供调用方处理开始输出后的
+/// 上游拒绝（额度耗尽 / 限流只影响后续调度，本轮不重放），再按失败返回。
+fn collect_non_stream_round(
+    mut decoder: EventStreamDecoder,
+    body: &[u8],
+    mut guard: Option<&mut crate::model::usage::RequestGuard>,
+    mut on_event: impl FnMut(&Event, &mut HashMap<String, String>),
+) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+    let mut fail = |reason: String| {
+        tracing::warn!(%reason, "上游 EventStream 请求失败");
+        if let Some(guard) = guard.as_deref_mut() {
+            guard.fail(&reason);
+        }
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(ErrorResponse::new(
+                "api_error",
+                "Upstream response interrupted. Please retry your request.",
+            )),
+        )
+    };
+    // 普通工具的待拼接 JSON 直接保存在未闭合集合中。桥接自行聚合，只在此登记 ID。
+    let mut open_tools = HashMap::new();
+    let mut closed_tools = HashSet::new();
+    // 单帧损坏 / 无法解析：解码器跳过该帧继续（连续错误仍可累计到 TooManyErrors），
+    // 但帧内容已丢失，本轮收尾时按失败处理，不把残缺响应当作成功返回
+    let mut corrupted: Option<String> = None;
+    for result in decoder.decode_chunk(body) {
+        let event = match result.and_then(Event::from_frame) {
+            Ok(event) => event,
+            Err(e @ (ParseError::TooManyErrors { .. } | ParseError::BufferOverflow { .. })) => {
+                return Err(fail(format!("Upstream EventStream decoder failed: {e}")));
+            }
+            Err(e) => {
+                tracing::warn!("解码事件失败: {}", e);
+                if corrupted.is_none() {
+                    corrupted = Some(e.to_string());
+                }
+                continue;
+            }
+        };
+        if let Some(message) = event.failure_message() {
+            on_event(&event, &mut open_tools);
+            return Err(fail(message));
+        }
+        if let Event::ToolUse(tool) = &event
+            && closed_tools.contains(&tool.tool_use_id)
+        {
+            continue;
+        }
+        on_event(&event, &mut open_tools);
+        if let Event::ToolUse(tool) = event {
+            if tool.stop {
+                open_tools.remove(&tool.tool_use_id);
+                closed_tools.insert(tool.tool_use_id);
+            } else {
+                open_tools.entry(tool.tool_use_id).or_default();
+            }
+        }
+    }
+    decoder
+        .finish_eof()
+        .map_err(|e| fail(format!("Upstream EventStream EOF: {e}")))?;
+    if let Some(e) = corrupted {
+        return Err(fail(format!("Upstream EventStream frame corrupted: {e}")));
+    }
+    if !open_tools.is_empty() {
+        return Err(fail(
+            "Upstream response ended with unfinished tools".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// 处理非流式请求
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_non_stream_request(
@@ -290,6 +367,8 @@ pub(crate) async fn handle_non_stream_request(
     cache_accounting: Option<crate::cache::breakpoint::CacheAccounting>,
     // 会话 conversationId（cache-miss 诊断按会话计算结算间隔与凭据变化）
     conversation_id: Option<String>,
+    // 客户端入口协议（Anthropic / OpenAI），仅随用量记录入库
+    protocol: crate::anthropic::types::ApiProtocol,
 ) -> Response {
     // 总耗时起点：进入 handler 即计时（到 record 落库前，口径见 proposal）
     let request_started_at = std::time::Instant::now();
@@ -305,6 +384,10 @@ pub(crate) async fn handle_non_stream_request(
         client_ip.clone(),
         user_agent.clone(),
     );
+    // 入口协议在请求入口即可确定（guard 覆盖失败 / 客户端取消的落库路径）
+    if let Some(guard) = request_guard.as_mut() {
+        guard.set_protocol(protocol.as_str());
+    }
 
     // 调用 Kiro API（支持多账号故障转移），同时带回选中账号瞬间的 identity_version
     let (response, credential_id, credential_identity_version) = match provider
@@ -368,10 +451,7 @@ pub(crate) async fn handle_non_stream_request(
     let mut native_reasoning = ReasoningContentEvent::default();
     let mut native_thinking_blocks = Vec::new();
     let mut tool_uses: Vec<serde_json::Value> = Vec::new();
-    let mut has_tool_use = false;
     let mut stop_reason = "end_turn".to_string();
-    // 从 contextUsageEvent 计算的实际输入 tokens（已弃用，保留诊断字段恒为 None）
-    let context_input_tokens: Option<i32> = None;
     let mut metered_cache = MeteredCache::default();
     let mut round_metering_usage: Option<f64> = None;
     let mut metering_usage: Option<f64> = None;
@@ -379,10 +459,6 @@ pub(crate) async fn handle_non_stream_request(
     // 防止在途更换同 ID 凭据后把旧响应扣给新身份
     let mut current_round_credential_id = credential_id;
     let mut current_round_identity_version = credential_identity_version;
-
-    // 收集工具调用的增量 JSON
-    let mut tool_json_buffers: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
 
     // ---- web_search 非流式桥接状态（D4 非流式段 / D5）----
     // 多轮上限 min(max_uses, 5)（D8）；bridge_ctx 为 None 时 max_rounds = 0，
@@ -410,18 +486,16 @@ pub(crate) async fn handle_non_stream_request(
     let mut body_bytes = body_bytes;
     'rounds: loop {
         // 解析事件流（首次请求与每轮续请求共用同一套收集逻辑）
-        let mut decoder = EventStreamDecoder::new();
-        for chunk in body_bytes.chunks(64 * 1024) {
-            if let Err(e) = decoder.feed(chunk) {
-                return fail_round(&mut request_guard, e.into(), model, input_tokens);
-            }
-            for result in decoder.decode_iter() {
-                let event = match result.and_then(Event::from_frame) {
-                    Ok(event) => event,
-                    Err(e) => return fail_round(&mut request_guard, e.into(), model, input_tokens),
-                };
+        // 开始输出后上游拒绝的状态（额度耗尽 / 限流），本轮失败时据此选择返回给客户端的错误
+        let mut late_rejection: Option<StatusCode> = None;
+        let round_result = collect_non_stream_round(
+            EventStreamDecoder::new(),
+            &body_bytes,
+            request_guard.as_mut(),
+            |event, tool_json_buffers| {
+                // 准入后的拒绝只改变后续调度（额度耗尽退出调度 / 限流冷却），本轮不重放
                 if let Some((status, body)) =
-                    crate::kiro::provider::KiroProvider::event_failure(&event)
+                    crate::kiro::provider::KiroProvider::event_failure(event)
                 {
                     provider.observe_late_rejection(
                         current_round_credential_id,
@@ -429,25 +503,10 @@ pub(crate) async fn handle_non_stream_request(
                         status,
                         body,
                     );
-                    let reason = match status {
-                        StatusCode::PAYMENT_REQUIRED => "quota_exhausted_after_output",
-                        StatusCode::TOO_MANY_REQUESTS => {
-                            "429: upstream account throttled after admission"
-                        }
-                        _ => "Upstream generation failed after admission",
-                    };
-                    return fail_round(
-                        &mut request_guard,
-                        anyhow::anyhow!(reason),
-                        model,
-                        input_tokens,
-                    );
+                    late_rejection = Some(status);
+                    return;
                 }
-                collect_native_reasoning(
-                    &event,
-                    &mut native_reasoning,
-                    &mut native_thinking_blocks,
-                );
+                collect_native_reasoning(event, &mut native_reasoning, &mut native_thinking_blocks);
                 match event {
                     Event::AssistantResponse(resp) => {
                         text_content.push_str(&resp.content);
@@ -461,7 +520,7 @@ pub(crate) async fn handle_non_stream_request(
                             &mut collecting,
                             rounds_used,
                             max_rounds,
-                            &tool_use,
+                            tool_use,
                         );
                         if intercepted {
                             // 计费口径（S2，对齐流式 bridge_handle_event 与
@@ -478,10 +537,8 @@ pub(crate) async fn handle_non_stream_request(
                                 pending_search.push_back(pending);
                                 rounds_used += 1;
                             }
-                            continue;
+                            return;
                         }
-
-                        has_tool_use = true;
 
                         // 累积工具的 JSON 输入
                         let buffer = tool_json_buffers
@@ -524,26 +581,18 @@ pub(crate) async fn handle_non_stream_request(
                         );
                     }
                     Event::Metering(metering) => {
-                        metered_cache.update(&metering);
+                        // 桥接续轮内 metering 缓存字段按快照覆盖（缺失不等于零），见 MeteredCache
+                        metered_cache.update(metering);
                         round_metering_usage = Some(metering.usage);
                     }
-                    Event::Exception { exception_type, .. }
-                        if exception_type == "ContentLengthExceededException" =>
-                    {
+                    // 输出触达上游长度上限：不是失败，按 max_tokens 收尾（failure_message 已放行）
+                    event if event.is_length_limit() => {
                         stop_reason = "max_tokens".to_string();
                     }
                     _ => {}
                 }
-            }
-        }
-        if decoder.buffer_len() != 0 {
-            return fail_round(
-                &mut request_guard,
-                anyhow::anyhow!("Incomplete upstream EventStream frame"),
-                model,
-                input_tokens,
-            );
-        }
+            },
+        );
 
         flush_native_reasoning(&mut native_reasoning, &mut native_thinking_blocks);
 
@@ -555,6 +604,24 @@ pub(crate) async fn handle_non_stream_request(
                 Some(current_round_identity_version),
                 rc,
             );
+        }
+
+        if let Err(error) = round_result {
+            // 守卫已在 collect_non_stream_round 内记为失败；开始输出后的额度耗尽 / 限流
+            // 按 402 / 429 告知客户端（请求未重放），其余终止帧与损坏帧保持 502
+            return match late_rejection {
+                Some(StatusCode::PAYMENT_REQUIRED) => map_provider_error_with_context(
+                    anyhow::anyhow!("quota_exhausted_after_output"),
+                    model,
+                    input_tokens,
+                ),
+                Some(StatusCode::TOO_MANY_REQUESTS) => map_provider_error_with_context(
+                    anyhow::anyhow!("429: upstream account throttled after admission"),
+                    model,
+                    input_tokens,
+                ),
+                _ => error.into_response(),
+            };
         }
 
         // 事件读取完毕：无待执行搜索 → 全部轮次结束，退出收集循环
@@ -632,26 +699,8 @@ pub(crate) async fn handle_non_stream_request(
     // 确定 stop_reason：tool_use 优先级最高，存在工具调用时无条件覆盖
     // max_tokens / model_context_window_exceeded（这些是下一轮才该报告的状态，
     // 不能盖掉本轮的 tool_use，否则客户端只渲染工具块而不执行）。
+    let has_tool_use = !tool_uses.is_empty();
     if has_tool_use {
-        // [TOOLUSE-DIAG] 非流式工具调用收尾诊断：记录覆盖前的原始 stop_reason。
-        //
-        // 仅在收到过 ToolUse 事件却没拼出任何完整调用时用 warn 上报 —— 此时客户端会
-        // 收到 stop_reason=tool_use 但 content 里没有 tool_use 块，即"只显示 call
-        // 不执行"的结构特征。正常情况降为 debug，避免每个响应刷一条警告。
-        if tool_uses.is_empty() {
-            tracing::warn!(
-                "[TOOLUSE-DIAG] non_stream 结构异常: has_tool_use=true 但无完整工具调用 \
-                 raw_stop_reason={} tool_use_count=0 final_stop_reason=tool_use",
-                stop_reason,
-            );
-        } else {
-            tracing::debug!(
-                "[TOOLUSE-DIAG] non_stream has_tool_use=true raw_stop_reason={} \
-                 tool_use_count={} final_stop_reason=tool_use",
-                stop_reason,
-                tool_uses.len(),
-            );
-        }
         stop_reason = "tool_use".to_string();
     }
 
@@ -660,10 +709,16 @@ pub(crate) async fn handle_non_stream_request(
         split_non_stream_thinking(&text_content, !native_thinking_blocks.is_empty());
     text_content = visible_text;
 
-    // 响应前缀防护：剔除模型偶发回声用户 `<system-reminder>` 块的情况
-    // （见 `stream::echo_guard` 模块文档）。非流式路径已拿到完整文本，
-    // 一次性调用即可（无需跨 chunk 状态）。
-    text_content = crate::anthropic::stream::ResponseEchoGuard::new().filter(&text_content);
+    // 响应前缀防护：剔除模型偶发回声用户 `<system-reminder>` 块的情况，并显式 flush 未闭合短前缀
+    {
+        let mut guard = crate::anthropic::stream::ResponseEchoGuard::new();
+        let mut filtered = guard.filter(&text_content);
+        let flushed = guard.flush();
+        if !flushed.is_empty() {
+            filtered.push_str(&flushed);
+        }
+        text_content = filtered;
+    }
 
     // JSON schema 结构化输出：去除模型可能添加的 Markdown 代码围栏
     if json_schema_requested && !text_content.is_empty() {
@@ -696,14 +751,12 @@ pub(crate) async fn handle_non_stream_request(
     }
 
     // 退化响应（只有 thinking）与流式路径对齐报 max_tokens；但绝不覆盖 tool_use ——
-    // 那会让客户端只渲染工具块而不执行（见上方 [TOOLUSE-DIAG] 注释）。
+    // 那会让客户端只渲染工具块而不执行。
     if thinking_only && !has_tool_use {
         stop_reason = "max_tokens".to_string();
     }
 
     // contextUsage 本地化后 input_tokens 来源优先级：metering 真值 → 本地 count_all_tokens 估算
-    // `context_input_tokens` 已弃用（始终为 None），保留参数仅供 cap_input_tokens 签名兼容
-    let _ = context_input_tokens; // 标记已读以避免 unused
     let raw_final_input_tokens = input_tokens;
     let final_input_tokens =
         super::super::stream::cap_input_tokens_pub(raw_final_input_tokens, input_tokens, model);
@@ -822,7 +875,7 @@ pub(crate) async fn handle_non_stream_request(
             key_id,
             model.to_string(),
             final_input_tokens,
-            output_tokens,
+            billed_output_tokens,
             crate::model::usage::RecordOptions {
                 credential_id: Some(credential_id),
                 client_ip,
@@ -836,6 +889,7 @@ pub(crate) async fn handle_non_stream_request(
                 thinking_token_count,
                 is_stream: Some(false),
                 user_agent,
+                protocol: Some(protocol.as_str().to_string()),
             },
         );
     }
@@ -867,6 +921,115 @@ pub(crate) async fn handle_non_stream_request(
 #[cfg(test)]
 mod native_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn nonstream_round_records_terminal_frame_and_tool_errors() {
+        use crate::model::usage::{RequestGuard, UsageTracker};
+        use crate::perf_bench::{build_event_stream_frame, build_typed_event_stream_frame};
+        use std::sync::Arc;
+
+        let ok = build_event_stream_frame("assistantResponseEvent", br#"{"content":"OK"}"#);
+        let tool = |id: &str, stop| {
+            build_event_stream_frame(
+                "toolUseEvent",
+                &serde_json::to_vec(&json!({"toolUseId":id, "name":"Read", "stop": stop})).unwrap(),
+            )
+        };
+        let parallel = [tool("a", false), tool("b", false), tool("b", true)].concat();
+        let big = build_event_stream_frame("unknown", &[0; 256]);
+        for (tail, diagnostic) in [
+            (&ok[..9], "EOF"),
+            (&[0xff; 32], "连续错误过多"),
+            (big.as_slice(), "缓冲区溢出"),
+            (parallel.as_slice(), "unfinished tools"),
+            (
+                &build_typed_event_stream_frame(
+                    "error",
+                    ":error-code",
+                    "InternalFailure",
+                    b"failure",
+                ),
+                "InternalFailure",
+            ),
+            (
+                &build_typed_event_stream_frame(
+                    "exception",
+                    ":exception-type",
+                    "InternalServerException",
+                    b"failure",
+                ),
+                "InternalServerException",
+            ),
+        ] {
+            let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            let tracker = Arc::new(UsageTracker::load(dir.join("usage.json")).unwrap());
+            let mut guard = RequestGuard::new(
+                Some(&tracker),
+                Some(1),
+                "model",
+                false,
+                std::time::Instant::now(),
+                None,
+                None,
+            );
+            let mut text = String::new();
+            let decoder = EventStreamDecoder::with_config(16, 5, 200);
+            let (status, error) = collect_non_stream_round(
+                decoder,
+                &[ok.as_slice(), tail].concat(),
+                guard.as_mut(),
+                |event, _| {
+                    if let Event::AssistantResponse(reply) = event {
+                        text.push_str(&reply.content);
+                    }
+                },
+            )
+            .unwrap_err();
+            assert_eq!(text, "OK");
+            assert_eq!(status, StatusCode::BAD_GATEWAY);
+            assert_eq!(error.error.error_type, "api_error");
+            drop(guard);
+            let records = tracker
+                .get_records_paged(1, 1, 10, &Default::default())
+                .records;
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].outcome.as_deref(), Some("failed"));
+            assert!(
+                records[0]
+                    .error_message
+                    .as_ref()
+                    .unwrap()
+                    .contains(diagnostic),
+                "{diagnostic}"
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn nonstream_round_treats_content_length_exception_as_max_tokens() {
+        use crate::perf_bench::{build_event_stream_frame, build_typed_event_stream_frame};
+
+        let mut body = build_event_stream_frame("assistantResponseEvent", br#"{"content":"OK"}"#);
+        body.extend(build_typed_event_stream_frame(
+            "exception",
+            ":exception-type",
+            "ContentLengthExceededException",
+            b"too long",
+        ));
+        let mut text = String::new();
+        let mut length_limited = false;
+        collect_non_stream_round(EventStreamDecoder::new(), &body, None, |event, _| {
+            if let Event::AssistantResponse(reply) = event {
+                text.push_str(&reply.content);
+            }
+            length_limited |= event.is_length_limit();
+        })
+        .expect("输出长度上限不应作为失败返回");
+        assert_eq!(text, "OK");
+        assert!(length_limited);
+    }
 
     #[test]
     fn test_apply_outbound_cache_policy_rewrites_split() {

@@ -26,12 +26,12 @@ fn mock_usage(limit: f64, used: f64, next_reset: Option<f64>) -> UsageLimitsResp
             overage_rate: None,
             overage_cap: None,
             current_usage: used as i64,
-            current_usage_with_precision: used,
+            current_usage_with_precision: Some(used),
             bonuses: Vec::new(),
             free_trial_info: None,
             next_date_reset: next_reset,
             usage_limit: limit as i64,
-            usage_limit_with_precision: limit,
+            usage_limit_with_precision: Some(limit),
         }],
     }
 }
@@ -920,4 +920,35 @@ fn late_rejection_does_not_disable_a_replaced_account() {
     manager.cool_account(1, 0, std::time::Duration::from_secs(30));
     assert!(manager.ready_to_send(1, 1));
     assert!(!manager.ready_to_send(1, 0));
+}
+
+#[test]
+fn cold_start_metering_does_not_drop_inflight_first_usage_snapshot() {
+    let c1 = KiroCredentials {
+        id: Some(1),
+        reserve_credits: Some(100.0),
+        ..Default::default()
+    };
+    let manager = MultiTokenManager::new(Config::default(), vec![c1], None, None, true).unwrap();
+
+    // 模拟首个 getUsageLimits 查询发起时快照尚不存在（started_seq = 0）
+    let started_seq = 0u64;
+    // 查询在途期间，另一并发请求完成了 metering 扣减，插入 Unknown 占位快照
+    manager.record_credits_used_for_identity(1, Some(0), 25.0);
+
+    // 首个上游余额响应返回并携带 started_seq = 0，不应被误判为乱序旧响应丢弃
+    manager.update_balance_snapshot_for_identity(
+        1,
+        0,
+        0.0,
+        started_seq,
+        &mock_usage(1_000.0, 400.0, None),
+    );
+
+    let snap = manager.balance_snapshots.lock().get(&1).unwrap().clone();
+    assert!(
+        matches!(snap.state, BalanceSnapshotState::Known { usage_limit, current_usage, .. } if usage_limit == 1_000.0 && current_usage == 400.0),
+        "冷启动并发 metering 不得阻断首次上游 Known 快照落地"
+    );
+    assert_eq!(snap.local_delta_credits, 25.0);
 }

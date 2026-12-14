@@ -10,6 +10,7 @@ import { ModalityIcons } from '@/components/modality-icons'
 import { useCredentialModels } from '@/hooks/use-credentials'
 import { parseError } from '@/lib/utils'
 import {
+  AUTO_MODEL_ID,
   familyLabel,
   formatRate,
   formatRateRange,
@@ -28,13 +29,27 @@ export function ModelsDialog({ credentialId, open, onOpenChange }: ModelsDialogP
   const { data, isLoading, error } = useCredentialModels(credentialId)
 
   const groups = data ? groupByFamily(data.data) : []
+  // 模型总数跟随标题展示；auto 是本代理的智能路由伪模型，非上游真实模型，不计入
+  // 加载中或失败时 data 为空，不显示数字（与余额弹窗「支持模型」卡片同口径）
+  const total = data?.data.filter((m) => m.id !== AUTO_MODEL_ID).length
+  const title = t('credentials.modelsDialogTitle', { id: credentialId })
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-lg sm:pr-4">
         <DialogHeader>
-          <DialogTitle>
-            {t('credentials.modelsDialogTitle', { id: credentialId })}
+          {/* 数量用带单位的徽章而非裸数字（裸数字易被读成版本号/页码）；
+              pr-7 给右上角绝对定位的关闭按钮留出宽度 */}
+          <DialogTitle className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 pr-7">
+            {title}
+            {total != null && (
+              <span
+                title={t('credentials.modelCountTooltip')}
+                className="flex-none whitespace-nowrap rounded-[4px] bg-surface-3/80 px-1.5 py-0.5 font-mono text-[10.5px] font-semibold tracking-[0.02em] text-ink-2"
+              >
+                {t('credentials.modelCountBadge', { count: total })}
+              </span>
+            )}
           </DialogTitle>
         </DialogHeader>
 

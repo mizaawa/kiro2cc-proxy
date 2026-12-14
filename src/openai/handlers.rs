@@ -21,7 +21,7 @@ use axum::{Extension, Json};
 use futures::StreamExt;
 use serde_json::{Value, json};
 
-use crate::anthropic::handlers::post_messages;
+use crate::anthropic::handlers::post_messages_inner;
 use crate::anthropic::middleware::{ApiKeyContext, AppState};
 
 use super::chat_request;
@@ -34,17 +34,27 @@ use super::sse::{SseItem, SseParser};
 /// 两种协议的流式转换器共享的形状，让 SSE 包装逻辑只写一遍
 trait StreamConverter {
     fn on_event(&mut self, name: &str, data: &Value) -> Vec<String>;
+    /// 仅用于显式终止标记 `data: [DONE]`；EOF 未见 `message_stop` 时走 [`interrupted`]
+    fn finish(&mut self) -> Vec<String>;
 }
 
 impl StreamConverter for ChatStreamConverter {
     fn on_event(&mut self, name: &str, data: &Value) -> Vec<String> {
         ChatStreamConverter::on_event(self, name, data)
     }
+
+    fn finish(&mut self) -> Vec<String> {
+        ChatStreamConverter::finish(self)
+    }
 }
 
 impl StreamConverter for ResponsesStreamConverter {
     fn on_event(&mut self, name: &str, data: &Value) -> Vec<String> {
         ResponsesStreamConverter::on_event(self, name, data)
+    }
+
+    fn finish(&mut self) -> Vec<String> {
+        ResponsesStreamConverter::finish(self)
     }
 }
 
@@ -264,7 +274,7 @@ async fn forward_and_wrap(
     }
 }
 
-/// 把 Anthropic 请求体交给下游 handler
+/// 把 Anthropic 请求体交给下游 handler（按值接管 `anthropic_body` 消除整包深拷贝）
 fn forward_to_anthropic(
     state: AppState,
     identity: Option<Extension<ApiKeyContext>>,
@@ -273,6 +283,7 @@ fn forward_to_anthropic(
     anthropic_body: Value,
     structured_output: bool,
 ) -> impl std::future::Future<Output = Response> + use<> {
+    // OpenAI 协议是自动前缀缓存：断点记账开启时原地补顶层自动缓存标记（零克隆）
     let bytes = anthropic_request_bytes(anthropic_body, state.breakpoint_cache.is_some());
     let mut headers = headers;
     if structured_output {
@@ -282,7 +293,15 @@ fn forward_to_anthropic(
             header::HeaderValue::from_static("1"),
         );
     }
-    post_messages(State(state), identity, ConnectInfo(addr), headers, bytes)
+    // 协议显式传 OpenAi：下游仅据此把来源写进用量记录，请求内容不变
+    post_messages_inner(
+        state,
+        identity,
+        addr,
+        headers,
+        bytes,
+        crate::anthropic::types::ApiProtocol::OpenAi,
+    )
 }
 
 /// OpenAI 请求没有 Anthropic 断点。只有开启本地断点记账时才补自动缓存标记；
@@ -343,17 +362,36 @@ fn stream_openai_response(body: Body, converter: Box<dyn StreamConverter + Send>
                 Some(Ok(chunk)) => {
                     let mut buf = String::new();
                     for item in parser.push(&chunk) {
-                        if let SseItem::Event { name, data } = item {
-                            for frame in converter.on_event(&name, &data) {
-                                buf.push_str(&frame);
-                            }
+                        let (frames, terminal) = match item {
+                            SseItem::Event { name, data } => (
+                                converter.on_event(&name, &data),
+                                matches!(name.as_str(), "error" | "message_stop"),
+                            ),
+                            SseItem::Done => (converter.finish(), true),
+                        };
+                        for frame in frames {
+                            buf.push_str(&frame);
                         }
-                        // SseItem::Done：Anthropic 侧不发，收到也无需转发
+                        if terminal {
+                            return Some((Ok(Bytes::from(buf)), None));
+                        }
                     }
                     if buf.is_empty() {
-                        // 本次 chunk 只含半帧或 ping，继续等下一块
+                        // 收到上游 ping 保活帧时透传 SSE 注释行，重置反代/客户端读超时，
+                        // 避免长思考期间被 Nginx / Cloudflare / ALB 误掐连接。
+                        if parser.take_ping_seen() {
+                            return Some((
+                                Ok::<Bytes, std::convert::Infallible>(Bytes::from_static(
+                                    b": keep-alive\n\n",
+                                )),
+                                Some((ds, parser, converter)),
+                            ));
+                        }
+                        // 本次 chunk 只含半帧，继续等下一块
                         continue;
                     }
+                    // 已产生正常数据帧，清除累计 ping 标记
+                    let _ = parser.take_ping_seen();
                     return Some((
                         Ok::<Bytes, std::convert::Infallible>(Bytes::from(buf)),
                         Some((ds, parser, converter)),
@@ -398,3 +436,22 @@ fn stream_openai_response(body: Body, converter: Box<dyn StreamConverter + Send>
 #[cfg(test)]
 #[path = "usage_tests.rs"]
 mod usage_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn upstream_done_releases_body_and_ignores_late_frames() {
+        let body = Body::from(
+            "data: [DONE]\n\nevent: content_block_delta\ndata: {\"delta\":{\"type\":\"text_delta\",\"text\":\"late\"}}\n\n",
+        );
+        let response =
+            stream_openai_response(body, Box::new(ChatStreamConverter::new("model", false)));
+        let wire = read_body(response.into_body()).await;
+        let text = std::str::from_utf8(&wire).unwrap();
+        assert_eq!(text.matches("[DONE]").count(), 1);
+        assert!(text.ends_with("data: [DONE]\n\n"));
+        assert!(!text.contains("late"));
+    }
+}

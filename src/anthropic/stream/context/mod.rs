@@ -14,8 +14,8 @@ use crate::model::usage::{RequestGuard, UsageTracker};
 use super::calib::cap_input_tokens;
 use super::state::{SseEvent, SseStateManager};
 use super::thinking::{
-    find_char_boundary, find_real_thinking_end_tag, find_real_thinking_end_tag_at_buffer_end,
-    find_real_thinking_start_tag,
+    find_real_thinking_end_tag, find_real_thinking_end_tag_at_buffer_end,
+    find_real_thinking_start_tag, tag_buffer_boundary,
 };
 use crate::anthropic::usage::{outbound_usage, usage_json};
 
@@ -109,6 +109,8 @@ pub struct StreamContext {
     credits_recorded: bool,
     /// 本请求是子代理请求：credits 计入主对话 turn，但不输出汇总行
     credits_is_sub: bool,
+    /// 客户端入口协议（None = 未注入，落库缺省；正常路径均由 handler 注入）
+    protocol: Option<crate::anthropic::types::ApiProtocol>,
     /// 请求结果守卫：正常落库时解除，未走到终点就被丢弃即记为客户端取消
     request_guard: Option<RequestGuard>,
     /// 多账号 Token 管理器（用于按轮次上报真实 credits 消耗，驱动保留额度保护）
@@ -174,6 +176,7 @@ impl StreamContext {
             credits_footer: None,
             credits_recorded: false,
             credits_is_sub: false,
+            protocol: None,
             request_guard: None,
             token_manager: None,
             round_credential_id: None,
@@ -324,7 +327,7 @@ impl StreamContext {
     }
 
     /// 出站事件统一经此处理：开启文本化时改写 thinking 块，否则原样返回
-    fn render_outbound(&mut self, events: Vec<SseEvent>) -> Vec<SseEvent> {
+    pub(crate) fn render_outbound(&mut self, events: Vec<SseEvent>) -> Vec<SseEvent> {
         match self.thinking_text.as_mut() {
             Some(rewriter) => rewriter.rewrite(events),
             None => events,
@@ -334,6 +337,12 @@ impl StreamContext {
     /// 设置 effort 级别（随 usage 记录入库）
     pub fn with_effort(mut self, effort: Option<String>) -> Self {
         self.effort = effort;
+        self
+    }
+
+    /// 设置入口协议（随 usage 记录入库）
+    pub fn with_protocol(mut self, protocol: crate::anthropic::types::ApiProtocol) -> Self {
+        self.protocol = Some(protocol);
         self
     }
 
@@ -486,6 +495,20 @@ impl StreamContext {
 
     /// 处理 Kiro 事件并转换为 Anthropic SSE 事件
     pub fn process_kiro_event(&mut self, event: &Event) -> Vec<SseEvent> {
+        if let Some(reason) = event.failure_message() {
+            tracing::error!(%reason, "上游报告 EventStream 错误");
+            self.fail_request(&reason);
+            return vec![SseEvent::new(
+                "error",
+                json!({
+                    "type": "error",
+                    "error": {
+                        "type": "api_error",
+                        "message": "Upstream reported an error before the response finished. Please retry."
+                    }
+                }),
+            )];
+        }
         let events = self.process_kiro_event_raw(event);
         self.render_outbound(events)
     }
@@ -538,6 +561,11 @@ impl StreamContext {
                 Vec::new()
             }
 
+            // 输出触达长度上限：不是失败，按 max_tokens 正常收尾（failure_message 已放行）
+            event if event.is_length_limit() => {
+                self.state_manager.set_stop_reason("max_tokens");
+                Vec::new()
+            }
             Event::CodeReference(code_ref) => {
                 for r in &code_ref.references {
                     tracing::debug!(
@@ -547,24 +575,6 @@ impl StreamContext {
                         r.url
                     );
                 }
-                Vec::new()
-            }
-            Event::Error {
-                error_code,
-                error_message,
-            } => {
-                tracing::error!("收到错误事件: {} - {}", error_code, error_message);
-                Vec::new()
-            }
-            Event::Exception {
-                exception_type,
-                message,
-            } => {
-                // 处理 ContentLengthExceededException
-                if exception_type == "ContentLengthExceededException" {
-                    self.state_manager.set_stop_reason("max_tokens");
-                }
-                tracing::warn!("收到异常事件: {} - {}", exception_type, message);
                 Vec::new()
             }
             _ => Vec::new(),
@@ -581,7 +591,10 @@ impl StreamContext {
         // 文档 `echo_guard`）。放在最前面统一处理：命中时整段剥离后再继续走正常
         // 流程（含 thinking 标签解析），不命中/已决出结果后永久透传，不影响吞吐。
         let content = self.echo_guard.filter(content);
-        let content = content.as_str();
+        self.process_filtered_content(&content)
+    }
+
+    fn process_filtered_content(&mut self, content: &str) -> Vec<SseEvent> {
         if content.is_empty() {
             return Vec::new();
         }
@@ -645,23 +658,19 @@ impl StreamContext {
                     );
                     events.extend(start_events);
                 } else {
-                    // 没有找到 <thinking>，检查是否可能是部分标签
-                    // 保留可能是部分标签的内容
+                    // 没有找到 <thinking>，保留末尾可能是部分标签 + 1 字节前导引号保护，
+                    // 防止被引用假标签的前导反引号先被切走导致下一个 chunk 误判为真标签
                     let target_len = self
                         .thinking_buffer
                         .len()
-                        .saturating_sub("<thinking>".len());
-                    let safe_len = find_char_boundary(&self.thinking_buffer, target_len);
+                        .saturating_sub("<thinking>".len() + 1);
+                    let safe_len = tag_buffer_boundary(&self.thinking_buffer, target_len);
                     if safe_len > 0 {
-                        let safe_content = self.thinking_buffer[..safe_len].to_string();
-                        // 如果 thinking 尚未提取，且安全内容只是空白字符，
-                        // 则不发送为 text_delta，继续保留在缓冲区等待更多内容。
-                        // 这避免了 4.6 模型中 <thinking> 标签跨事件分割时，
-                        // 前导空白（如 "\n\n"）被错误地创建为 text 块，
-                        // 导致 text 块先于 thinking 块出现的问题。
-                        if !safe_content.is_empty() && !safe_content.trim().is_empty() {
+                        let is_blank = self.thinking_buffer[..safe_len].trim().is_empty();
+                        if !is_blank {
+                            let safe_content = self.thinking_buffer[..safe_len].to_string();
                             events.extend(self.create_text_delta_events(&safe_content));
-                            self.thinking_buffer = self.thinking_buffer[safe_len..].to_string();
+                            self.thinking_buffer.drain(..safe_len);
                         }
                     }
                     break;
@@ -670,7 +679,7 @@ impl StreamContext {
                 // 剥离 <thinking> 标签后紧跟的换行符（可能跨 chunk）
                 if self.strip_thinking_leading_newline {
                     if self.thinking_buffer.starts_with('\n') {
-                        self.thinking_buffer = self.thinking_buffer[1..].to_string();
+                        self.thinking_buffer.drain(..1);
                         self.strip_thinking_leading_newline = false;
                     } else if !self.thinking_buffer.is_empty() {
                         // buffer 非空但不以 \n 开头，不再需要剥离
@@ -680,7 +689,8 @@ impl StreamContext {
                 }
 
                 // 在 thinking 块内，查找 </thinking> 结束标签（跳过被反引号包裹的）
-                if let Some(end_pos) = find_real_thinking_end_tag(&self.thinking_buffer) {
+                if let Some((end_pos, sep_len)) = find_real_thinking_end_tag(&self.thinking_buffer)
+                {
                     // 提取 thinking 内容
                     let thinking_content = self.thinking_buffer[..end_pos].to_string();
                     if !thinking_content.is_empty()
@@ -709,21 +719,17 @@ impl StreamContext {
                         }
                     }
 
-                    // 剥离 `</thinking>\n\n`（find_real_thinking_end_tag 已确认 \n\n 存在）
-                    self.thinking_buffer =
-                        self.thinking_buffer[end_pos + "</thinking>\n\n".len()..].to_string();
+                    // 剥离 `</thinking>\n\n` 或 `</thinking>\r\n\r\n`
+                    let after_tag = end_pos + "</thinking>".len();
+                    self.thinking_buffer.drain(..after_tag + sep_len);
                 } else {
-                    // 没有找到结束标签，发送当前缓冲区内容作为 thinking_delta。
-                    // 保留末尾可能是部分 `</thinking>\n\n` 的内容：
-                    // find_real_thinking_end_tag 要求标签后有 `\n\n` 才返回 Some，
-                    // 因此保留区必须覆盖 `</thinking>\n\n` 的完整长度（13 字节），
-                    // 否则当 `</thinking>` 已在 buffer 但 `\n\n` 尚未到达时，
-                    // 标签的前几个字符会被错误地作为 thinking_delta 发出。
+                    // 保留末尾可能是不完整的 `</thinking>\r\n\r\n` + 1 字节前导引号保护，
+                    // 原地 drain 复用缓冲区容量
                     let target_len = self
                         .thinking_buffer
                         .len()
-                        .saturating_sub("</thinking>\n\n".len());
-                    let safe_len = find_char_boundary(&self.thinking_buffer, target_len);
+                        .saturating_sub("</thinking>\r\n\r\n".len() + 1);
+                    let safe_len = tag_buffer_boundary(&self.thinking_buffer, target_len);
                     if safe_len > 0 {
                         let safe_content = self.thinking_buffer[..safe_len].to_string();
                         if !safe_content.is_empty()
@@ -733,7 +739,7 @@ impl StreamContext {
                                 self.create_thinking_delta_event(thinking_index, &safe_content),
                             );
                         }
-                        self.thinking_buffer = self.thinking_buffer[safe_len..].to_string();
+                        self.thinking_buffer.drain(..safe_len);
                     }
                     break;
                 }
@@ -883,14 +889,19 @@ impl StreamContext {
         )
     }
 
-    /// 处理工具使用事件
-    pub(crate) fn process_tool_use(
-        &mut self,
-        tool_use: &crate::kiro::model::events::ToolUseEvent,
-    ) -> Vec<SseEvent> {
-        let mut events = self.finish_native_thinking();
+    fn flush_echo_tail(&mut self) -> Vec<SseEvent> {
+        let tail = self.echo_guard.flush();
+        self.process_filtered_content(&tail)
+    }
 
-        self.state_manager.set_has_tool_use(true);
+    pub(crate) fn flush_echo_before_eof(&mut self) -> Vec<SseEvent> {
+        let events = self.flush_echo_tail();
+        self.render_outbound(events)
+    }
+
+    pub(crate) fn finish_text_before_tool(&mut self) -> Vec<SseEvent> {
+        let mut events = self.flush_echo_tail();
+        events.extend(self.finish_native_thinking());
 
         // tool_use 必须发生在 thinking 结束之后。
         // 但当 `</thinking>` 后面没有 `\n\n`（例如紧跟 tool_use 或流结束）时，
@@ -945,6 +956,15 @@ impl StreamContext {
             events.extend(self.create_text_delta_events(&buffered));
         }
 
+        events
+    }
+
+    /// 处理工具使用事件
+    pub(crate) fn process_tool_use(
+        &mut self,
+        tool_use: &crate::kiro::model::events::ToolUseEvent,
+    ) -> Vec<SseEvent> {
+        let mut events = self.finish_text_before_tool();
         // 获取或分配块索引
         let block_index = if let Some(&idx) = self.tool_block_indices.get(&tool_use.tool_use_id) {
             idx
@@ -1006,6 +1026,20 @@ impl StreamContext {
         events
     }
 
+    pub(crate) fn unfinished_tool_error(&mut self, unfinished_search: bool) -> Option<SseEvent> {
+        if !unfinished_search && !self.state_manager.has_open_tool_use() {
+            return None;
+        }
+        let message = "Upstream stream ended before the tool call finished. Please retry.";
+        self.fail_request(message);
+        Some(SseEvent::new(
+            "error",
+            json!({
+                "type": "error", "error": {"type": "overloaded_error", "message": message}
+            }),
+        ))
+    }
+
     /// 生成最终事件序列
     pub fn generate_final_events(&mut self) -> Vec<SseEvent> {
         let events = self.generate_final_events_raw();
@@ -1013,7 +1047,12 @@ impl StreamContext {
     }
 
     fn generate_final_events_raw(&mut self) -> Vec<SseEvent> {
-        let mut events = self.finish_native_thinking();
+        let mut events = self.flush_echo_tail();
+        if let Some(error) = self.unfinished_tool_error(false) {
+            events.push(error);
+            return events;
+        }
+        events.extend(self.finish_native_thinking());
 
         // Flush thinking_buffer 中的剩余内容
         if self.thinking_enabled && !self.thinking_buffer.is_empty() {
@@ -1223,6 +1262,7 @@ impl StreamContext {
                     thinking_token_count: (thinking_tokens > 0).then_some(thinking_tokens),
                     is_stream: Some(true),
                     user_agent: self.user_agent.clone(),
+                    protocol: self.protocol.map(|p| p.as_str().to_string()),
                 },
             );
         }

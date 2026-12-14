@@ -5,7 +5,7 @@ use crate::anthropic::converter::{
     ConversionError, additional_fields_skipped, convert_request, is_gpt_model, is_luna_model,
 };
 use crate::anthropic::middleware::{ApiKeyContext, AppState};
-use crate::anthropic::types::ErrorResponse;
+use crate::anthropic::types::{ApiProtocol, ErrorResponse};
 
 use crate::kiro::model::requests::kiro::KiroRequest;
 use crate::token;
@@ -37,6 +37,19 @@ pub async fn post_messages(
     axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
     headers: axum::http::HeaderMap,
     body: Bytes,
+) -> Response {
+    post_messages_inner(state, identity, addr, headers, body, ApiProtocol::Anthropic).await
+}
+
+/// `post_messages` 的共享实现：Anthropic 端点传 [`ApiProtocol::Anthropic`]，OpenAI 兼容层
+/// 翻译后以 [`ApiProtocol::OpenAi`] 调用，协议仅随用量记录入库，不影响请求内容。
+pub(crate) async fn post_messages_inner(
+    state: AppState,
+    identity: Option<Extension<ApiKeyContext>>,
+    addr: std::net::SocketAddr,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+    protocol: ApiProtocol,
 ) -> Response {
     let mut payload = match parse_messages_request(&body) {
         Ok(p) => p,
@@ -224,13 +237,19 @@ pub async fn post_messages(
     };
 
     let fp_tracker = state.fingerprint_tracker.clone();
-    let fp_profile = fp_tracker.as_ref().map(|_| {
-        crate::cache::fingerprint::FingerprintTracker::build_profile_with_tools(
-            payload.system.as_deref(),
-            &payload.messages,
-            payload.tools.as_deref(),
+    // 仅在非流式且明确启用 fingerprint 时才构建画像；流式请求完全不使用 fp_profile，
+    // 此前无条件同步全量 canonicalize + SHA-256 + BPE 编码后直接丢弃（占预处理 35%+ CPU）
+    let fp_profile = if !payload.stream && fp_tracker.as_ref().is_some_and(|t| t.is_enabled()) {
+        Some(
+            crate::cache::fingerprint::FingerprintTracker::build_profile_with_tools(
+                payload.system.as_deref(),
+                &payload.messages,
+                payload.tools.as_deref(),
+            ),
         )
-    });
+    } else {
+        None
+    };
 
     // 估算"缓存前缀" token 数（system + tools + history 除最后一条 user 外的全部）
     // 必须在 count_all_tokens 消费 payload 之前先借用计算（口径与门控见 helpers::estimate_prefix_tokens）
@@ -267,20 +286,18 @@ pub async fn post_messages(
         .as_ref()
         .map(|t| t.is_enabled())
         .unwrap_or(false);
+    let mapped_for_log = crate::anthropic::converter::map_model(&payload.model)
+        .unwrap_or_else(|| payload.model.clone());
     let effective = if !requested {
         "关闭"
-    } else if is_luna_model(&payload.model) {
+    } else if is_luna_model(&mapped_for_log) {
         "不生效(luna不支持)"
-    } else if is_gpt_model(&payload.model) {
+    } else if is_gpt_model(&mapped_for_log) {
         "不生效(GPT系走reasoning.effort)"
+    } else if additional_fields_skipped(&mapped_for_log) {
+        "不生效(模型不支持该字段)"
     } else {
-        let mapped = crate::anthropic::converter::map_model(&payload.model)
-            .unwrap_or_else(|| payload.model.clone());
-        if additional_fields_skipped(&mapped) {
-            "不生效(模型不支持该字段)"
-        } else {
-            "开启"
-        }
+        "开启"
     };
     tracing::info!(
         model = %payload.model,
@@ -342,6 +359,7 @@ pub async fn post_messages(
             cache_accounting,
             conversation_id,
             credits_footer,
+            protocol,
         )
         .await
     } else {
@@ -369,6 +387,7 @@ pub async fn post_messages(
             user_agent,
             cache_accounting,
             conversation_id,
+            protocol,
         )
         .await
     }

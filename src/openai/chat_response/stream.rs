@@ -2,7 +2,8 @@
 //! 流式部分：Anthropic SSE → OpenAI `chat.completion.chunk` SSE 转换状态机
 
 use crate::openai::usage::Usage;
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 
 use super::nonstream::{map_finish_reason, new_completion_id, unix_now};
 
@@ -18,6 +19,12 @@ pub(crate) const INPUT_JSON_DELTA: &str = "input_json_delta";
 /// 常规注入、无需留痕的 delta 类型（丢弃且不记 WARN，避免每轮 thinking 产生噪声）
 pub(crate) const SIGNATURE_DELTA: &str = "signature_delta";
 
+/// 打开中的工具调用块状态：追踪是否收到过参数增量，无参工具在闭合时补发 `"{}"`
+struct ToolBlockState {
+    tool_index: usize,
+    has_args: bool,
+}
+
 ///
 /// 逐事件喂入 [`ChatStreamConverter::on_event`]，返回若干条待下发的 SSE 帧文本
 /// （已含 `data: ` 前缀与结尾空行）。上游流结束后调用 [`ChatStreamConverter::finish`]
@@ -29,12 +36,13 @@ pub(crate) struct ChatStreamConverter {
     model: String,
     include_usage: bool,
     role_sent: bool,
-    finish_sent: bool,
+    interrupted_tool: bool,
     done_sent: bool,
-    /// Anthropic block index → OpenAI tool_calls index
-    tool_index_by_block: std::collections::HashMap<i64, usize>,
+    /// Anthropic block index → OpenAI tool_calls 状态
+    tool_blocks: std::collections::HashMap<i64, ToolBlockState>,
     next_tool_index: usize,
     finish_reason: &'static str,
+    /// 按字段累积 `message_start.message.usage` 与 `message_delta.usage` 的快照
     usage: Usage,
 }
 
@@ -46,9 +54,9 @@ impl ChatStreamConverter {
             model: client_model.to_string(),
             include_usage,
             role_sent: false,
-            finish_sent: false,
+            interrupted_tool: false,
             done_sent: false,
-            tool_index_by_block: std::collections::HashMap::new(),
+            tool_blocks: std::collections::HashMap::new(),
             next_tool_index: 0,
             finish_reason: "stop",
             usage: Usage::default(),
@@ -57,6 +65,9 @@ impl ChatStreamConverter {
 
     /// 处理一个上游事件，返回待下发的 SSE 帧
     pub(crate) fn on_event(&mut self, name: &str, data: &Value) -> Vec<String> {
+        if self.done_sent {
+            return Vec::new();
+        }
         match name {
             "message_start" => {
                 self.usage.update(data.pointer("/message/usage"));
@@ -64,8 +75,7 @@ impl ChatStreamConverter {
             }
             "content_block_start" => self.on_block_start(data),
             "content_block_delta" => self.on_block_delta(data),
-            // 块级收尾在 OpenAI 协议里没有对应事件
-            "content_block_stop" => Vec::new(),
+            "content_block_stop" => self.on_block_stop(data),
             "message_delta" => {
                 if let Some(reason) = data
                     .get("delta")
@@ -86,7 +96,19 @@ impl ChatStreamConverter {
         }
     }
 
-    /// 上游流结束时收尾：补发 finish_reason 帧、可选 usage 帧与 `[DONE]`
+    /// 闭合工具调用块：若整个块未收到任何 `input_json_delta`（无参工具），补发 `"{}"`
+    /// 避免 OpenAI 客户端拼接出空串 `""` 后 `JSON.parse("")` 报错。
+    fn on_block_stop(&mut self, data: &Value) -> Vec<String> {
+        let block_index = data.get("index").and_then(Value::as_i64).unwrap_or(0);
+        if let Some(state) = self.tool_blocks.remove(&block_index)
+            && !state.has_args
+        {
+            return vec![self.frame_tool_args_delta(state.tool_index, "{}")];
+        }
+        Vec::new()
+    }
+
+    /// 上游流结束时收尾：发送 finish_reason 帧、可选 usage 帧与 `[DONE]`
     pub(crate) fn finish(&mut self) -> Vec<String> {
         let mut frames = Vec::new();
         if self.done_sent {
@@ -95,17 +117,17 @@ impl ChatStreamConverter {
         // 极端情况下上游一个内容块都没给，仍要让客户端看到合法的 chunk 序列
         frames.extend(self.ensure_role_frame());
 
-        if !self.finish_sent {
-            self.finish_sent = true;
-            frames.push(self.frame(json!([{
-                "index": 0,
-                "delta": {},
-                "finish_reason": self.finish_reason,
-            }])));
+        if self.interrupted_tool || !self.tool_blocks.is_empty() {
+            frames.extend(self.on_error(&serde_json::json!({"error": {
+                "type": "overloaded_error",
+                "message": "Upstream ended a tool call before completion. Please retry."
+            }})));
+            return frames;
         }
+        frames.push(self.frame_finish(self.finish_reason));
 
         if self.include_usage {
-            frames.push(self.frame_with_usage(self.usage.chat()));
+            frames.push(self.frame_with_usage(&self.usage.chat()));
         }
 
         self.done_sent = true;
@@ -137,14 +159,26 @@ impl ChatStreamConverter {
             return Vec::new();
         }
         self.role_sent = true;
-        vec![self.frame(json!([{
-            "index": 0,
-            "delta": {"role": "assistant", "content": ""},
-            "finish_reason": Value::Null,
-        }]))]
+        #[derive(Serialize)]
+        struct RoleDelta {
+            role: &'static str,
+            content: &'static str,
+        }
+        vec![self.serialize_single_choice(
+            &RoleDelta {
+                role: "assistant",
+                content: "",
+            },
+            None,
+        )]
     }
 
     fn on_block_start(&mut self, data: &Value) -> Vec<String> {
+        let block_index = data.get("index").and_then(Value::as_i64).unwrap_or(0);
+        if self.tool_blocks.remove(&block_index).is_some() {
+            // 已经下发的工具首帧无法撤回，禁止客户端执行这轮未完整闭合的调用。
+            self.interrupted_tool = true;
+        }
         let block = match data.get("content_block") {
             Some(b) => b,
             None => return Vec::new(),
@@ -155,27 +189,61 @@ impl ChatStreamConverter {
         }
 
         let (Some(id), Some(name)) = (
-            block.get("id").and_then(Value::as_str),
-            block.get("name").and_then(Value::as_str),
+            block
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty()),
+            block
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty()),
         ) else {
             tracing::warn!("流式 tool_use 块缺少 id 或 name，已跳过");
             return Vec::new();
         };
 
-        let block_index = data.get("index").and_then(Value::as_i64).unwrap_or(0);
-        let tool_index = self.assign_tool_index(block_index);
+        let tool_index = self.next_tool_index;
+        self.next_tool_index += 1;
+        self.tool_blocks.insert(
+            block_index,
+            ToolBlockState {
+                tool_index,
+                has_args: false,
+            },
+        );
 
         let mut frames = self.ensure_role_frame();
-        frames.push(self.frame(json!([{
-            "index": 0,
-            "delta": {"tool_calls": [{
-                "index": tool_index,
-                "id": id,
-                "type": "function",
-                "function": {"name": name, "arguments": ""},
-            }]},
-            "finish_reason": Value::Null,
-        }])));
+        #[derive(Serialize)]
+        struct ToolStartFn<'a> {
+            name: &'a str,
+            arguments: &'static str,
+        }
+        #[derive(Serialize)]
+        struct ToolStartItem<'a> {
+            index: usize,
+            id: &'a str,
+            #[serde(rename = "type")]
+            kind: &'static str,
+            function: ToolStartFn<'a>,
+        }
+        #[derive(Serialize)]
+        struct ToolStartDelta<'a> {
+            tool_calls: [ToolStartItem<'a>; 1],
+        }
+        frames.push(self.serialize_single_choice(
+            &ToolStartDelta {
+                tool_calls: [ToolStartItem {
+                    index: tool_index,
+                    id,
+                    kind: "function",
+                    function: ToolStartFn {
+                        name,
+                        arguments: "",
+                    },
+                }],
+            },
+            None,
+        ));
         frames
     }
 
@@ -199,11 +267,11 @@ impl ChatStreamConverter {
                     return Vec::new();
                 }
                 let mut frames = self.ensure_role_frame();
-                frames.push(self.frame(json!([{
-                    "index": 0,
-                    "delta": {"content": text},
-                    "finish_reason": Value::Null,
-                }])));
+                #[derive(Serialize)]
+                struct ContentDelta<'a> {
+                    content: &'a str,
+                }
+                frames.push(self.serialize_single_choice(&ContentDelta { content: text }, None));
                 frames
             }
             THINKING_DELTA => {
@@ -215,11 +283,16 @@ impl ChatStreamConverter {
                     return Vec::new();
                 }
                 let mut frames = self.ensure_role_frame();
-                frames.push(self.frame(json!([{
-                    "index": 0,
-                    "delta": {"reasoning_content": text},
-                    "finish_reason": Value::Null,
-                }])));
+                #[derive(Serialize)]
+                struct ReasoningDelta<'a> {
+                    reasoning_content: &'a str,
+                }
+                frames.push(self.serialize_single_choice(
+                    &ReasoningDelta {
+                        reasoning_content: text,
+                    },
+                    None,
+                ));
                 frames
             }
             INPUT_JSON_DELTA => {
@@ -233,18 +306,13 @@ impl ChatStreamConverter {
                 let block_index = data.get("index").and_then(Value::as_i64).unwrap_or(0);
                 // 对应 tool_use 块的 start 因缺 id/name 被跳过时不会注册 index，这里也跳过，
                 // 避免下发一条客户端从未见过 id/name 的孤儿 tool_call delta
-                let Some(&tool_index) = self.tool_index_by_block.get(&block_index) else {
+                let Some(state) = self.tool_blocks.get_mut(&block_index) else {
                     return Vec::new();
                 };
+                state.has_args = true;
+                let tool_index = state.tool_index;
                 let mut frames = self.ensure_role_frame();
-                frames.push(self.frame(json!([{
-                    "index": 0,
-                    "delta": {"tool_calls": [{
-                        "index": tool_index,
-                        "function": {"arguments": partial},
-                    }]},
-                    "finish_reason": Value::Null,
-                }])));
+                frames.push(self.frame_tool_args_delta(tool_index, partial));
                 frames
             }
             // 伪造签名：丢弃且不留痕（每个 thinking 块都会注入一次）
@@ -256,42 +324,105 @@ impl ChatStreamConverter {
         }
     }
 
-    /// 取或分配某个上游 block 对应的 `tool_calls` index，保证同一块在整个流中稳定
-    fn assign_tool_index(&mut self, block_index: i64) -> usize {
-        if let Some(i) = self.tool_index_by_block.get(&block_index) {
-            return *i;
+    fn frame_tool_args_delta(&self, tool_index: usize, partial: &str) -> String {
+        #[derive(Serialize)]
+        struct ToolArgsFn<'a> {
+            arguments: &'a str,
         }
-        let i = self.next_tool_index;
-        self.next_tool_index += 1;
-        self.tool_index_by_block.insert(block_index, i);
-        i
-    }
-
-    fn frame(&self, choices: Value) -> String {
-        let mut chunk = json!({
-            "id": self.id,
-            "object": "chat.completion.chunk",
-            "created": self.created,
-            "model": self.model,
-            "choices": choices,
-        });
-        if self.include_usage {
-            chunk["usage"] = Value::Null;
+        #[derive(Serialize)]
+        struct ToolArgsItem<'a> {
+            index: usize,
+            function: ToolArgsFn<'a>,
         }
-        format!("data: {chunk}\n\n")
-    }
-
-    fn frame_with_usage(&self, usage: Value) -> String {
-        format!(
-            "data: {}\n\n",
-            json!({
-                "id": self.id,
-                "object": "chat.completion.chunk",
-                "created": self.created,
-                "model": self.model,
-                "choices": [],
-                "usage": usage,
-            })
+        #[derive(Serialize)]
+        struct ToolArgsDelta<'a> {
+            tool_calls: [ToolArgsItem<'a>; 1],
+        }
+        self.serialize_single_choice(
+            &ToolArgsDelta {
+                tool_calls: [ToolArgsItem {
+                    index: tool_index,
+                    function: ToolArgsFn { arguments: partial },
+                }],
+            },
+            None,
         )
+    }
+
+    fn frame_finish(&self, finish_reason: &'static str) -> String {
+        #[derive(Serialize)]
+        struct EmptyDelta {}
+        self.serialize_single_choice(&EmptyDelta {}, Some(finish_reason))
+    }
+
+    /// 强类型零中间 DOM 序列化单 choice chunk，消除每 token 的 `json!({})` BTreeMap 分配
+    ///
+    /// 开启 `include_usage` 时，非 usage 帧按 OpenAI 约定携带 `"usage": null`，
+    /// 只有末尾的 usage 帧给出真实值；未开启时完全不写该字段。
+    fn serialize_single_choice<D: Serialize>(
+        &self,
+        delta: &D,
+        finish_reason: Option<&'static str>,
+    ) -> String {
+        #[derive(Serialize)]
+        struct Choice<'a, D: Serialize> {
+            index: u8,
+            delta: &'a D,
+            finish_reason: Option<&'static str>,
+        }
+        #[derive(Serialize)]
+        struct Chunk<'a, D: Serialize> {
+            id: &'a str,
+            object: &'static str,
+            created: i64,
+            model: &'a str,
+            choices: [Choice<'a, D>; 1],
+            /// `Some(())` 序列化为 `null`；`None` 时省略字段
+            #[serde(skip_serializing_if = "Option::is_none")]
+            usage: Option<()>,
+        }
+        let chunk = Chunk {
+            id: &self.id,
+            object: "chat.completion.chunk",
+            created: self.created,
+            model: &self.model,
+            choices: [Choice {
+                index: 0,
+                delta,
+                finish_reason,
+            }],
+            usage: self.include_usage.then_some(()),
+        };
+        let mut buf = Vec::with_capacity(192);
+        buf.extend_from_slice(b"data: ");
+        let _ = serde_json::to_writer(&mut buf, &chunk);
+        buf.extend_from_slice(b"\n\n");
+        // serde_json 输出必然是合法 UTF-8
+        String::from_utf8(buf).unwrap_or_default()
+    }
+
+    fn frame_with_usage(&self, usage: &Value) -> String {
+        #[derive(Serialize)]
+        struct UsageChunk<'a> {
+            id: &'a str,
+            object: &'static str,
+            created: i64,
+            model: &'a str,
+            choices: [(); 0],
+            usage: &'a Value,
+        }
+        let chunk = UsageChunk {
+            id: &self.id,
+            object: "chat.completion.chunk",
+            created: self.created,
+            model: &self.model,
+            choices: [],
+            usage,
+        };
+        let mut buf = Vec::with_capacity(256);
+        buf.extend_from_slice(b"data: ");
+        let _ = serde_json::to_writer(&mut buf, &chunk);
+        buf.extend_from_slice(b"\n\n");
+        String::from_utf8(buf).unwrap_or_default()
     }
 }

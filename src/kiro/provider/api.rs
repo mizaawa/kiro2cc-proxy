@@ -80,7 +80,6 @@ impl KiroProvider {
         request_body: &str,
         bound_ids: &[u64],
     ) -> anyhow::Result<(reqwest::Response, u64)> {
-        let _permit = self.concurrency_limit.clone().acquire_owned().await?;
         let effective_pool = self.retry_pool_size(None, bound_ids);
         let max_retries = (effective_pool * MAX_RETRIES_PER_CREDENTIAL).min(MAX_TOTAL_RETRIES);
         let small_pool = effective_pool <= 1;
@@ -110,6 +109,7 @@ impl KiroProvider {
             {
                 Ok(c) => c,
                 Err(e) => {
+                    // 候选账号全部处于账号级冷却：返回带 retry_after 的 429，而不是 502
                     if let Some(delay) = self.token_manager.pool_cooldown(None, bound_ids) {
                         return Err(UpstreamThrottled {
                             message: "429: all eligible accounts cooling down".into(),
@@ -118,10 +118,20 @@ impl KiroProvider {
                         }
                         .into());
                     }
-                    if scope == bound_ids || last_error.is_none() {
-                        last_error = Some(e);
+                    // 重试范围已收窄（部分账号已用尽单账号重试次数）：剩余候选不可用即结束，
+                    // 保留此前更具体的上游错误
+                    if retry_scope.is_some() {
+                        if scope == bound_ids || last_error.is_none() {
+                            last_error = Some(e);
+                        }
+                        break;
                     }
-                    break;
+                    // 永久性选号失败（额度耗尽、手动禁用、refreshToken 撤销、模型不匹配）：重试无意义
+                    if e.is::<crate::kiro::token_manager::PermanentSelectionError>() {
+                        return Err(e);
+                    }
+                    last_error = Some(e);
+                    continue;
                 }
             };
 
@@ -147,8 +157,9 @@ impl KiroProvider {
                 continue;
             }
 
-            // 获取单账号并发 permit（非 sleep 的 continue/Err 分支依赖 _cred_permit 随作用域结束隐式释放；
-            // 仅进入 sleep 退避的分支需要显式 drop，以便退避等待期间归还槛位）
+            // 获取全局与单账号并发 permit（退避 sleep 前均显式释放，防止占坑导致全站假死）；
+            // 全局 permit 须为 Owned：成功时与单账号 permit 一起交给 hold_capacity 持有至响应体结束
+            let _permit = self.concurrency_limit.clone().acquire_owned().await?;
             let _cred_permit = self.semaphore_for(ctx.id).acquire_owned().await?;
             if !self
                 .token_manager
@@ -220,6 +231,7 @@ impl KiroProvider {
                     last_error = Some(e);
                     if attempt + 1 < max_retries {
                         drop(_cred_permit);
+                        drop(_permit);
                         sleep(Self::retry_delay(attempt)).await;
                     }
                     continue;
@@ -347,6 +359,7 @@ impl KiroProvider {
                     match action {
                         ThrottleAction::Retry(delay) => {
                             drop(_cred_permit);
+                            drop(_permit);
                             sleep(delay).await;
                         }
                         ThrottleAction::GiveUp => break,
@@ -372,6 +385,7 @@ impl KiroProvider {
                 last_error = Some(anyhow::anyhow!("MCP 请求失败: {} {}", status, body));
                 if attempt + 1 < max_retries {
                     drop(_cred_permit);
+                    drop(_permit);
                     sleep(Self::retry_delay(attempt)).await;
                 }
                 continue;
@@ -386,6 +400,7 @@ impl KiroProvider {
             last_error = Some(anyhow::anyhow!("MCP 请求失败: {} {}", status, body));
             if attempt + 1 < max_retries {
                 drop(_cred_permit);
+                drop(_permit);
                 sleep(Self::retry_delay(attempt)).await;
             }
         }
