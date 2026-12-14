@@ -178,7 +178,7 @@ export function ImageLightbox({ images, index, onIndexChange, onClose }: ImageLi
     >
       <DialogContent
         aria-describedby={undefined}
-        className="w-fit max-w-none border-0 bg-transparent p-0 shadow-none sm:p-0"
+        className="w-fit max-h-none max-w-none overflow-visible border-0 bg-transparent p-0 shadow-none sm:p-0"
         onKeyDown={(e) => {
           if (e.key === 'ArrowLeft') {
             e.preventDefault()

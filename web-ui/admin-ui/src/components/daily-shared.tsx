@@ -388,7 +388,8 @@ export function CustomRangeDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
+      {/* DatePicker 浮层为绝对定位，弹窗不能做滚动容器，否则浮层会被裁切 */}
+      <DialogContent className="overflow-visible sm:max-w-md">
         <DialogHeader>
           <DialogTitle>{t('dailyStats.customDialogTitle')}</DialogTitle>
         </DialogHeader>

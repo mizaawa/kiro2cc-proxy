@@ -255,8 +255,8 @@ export function EditCredentialDialog({ open, onOpenChange, credential }: EditCre
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg max-h-[85vh] flex flex-col">
-        <DialogHeader>
+      <DialogContent className="flex flex-col overflow-hidden sm:max-w-lg max-h-[85vh] supports-[height:100dvh]:max-h-[85dvh]">
+        <DialogHeader className="shrink-0">
           <div className="flex items-center gap-2.5">
             <span className="grid size-[34px] shrink-0 place-items-center rounded-[9px] bg-brand-soft text-brand">
               <Pencil className="size-4" aria-hidden="true" />
@@ -271,7 +271,7 @@ export function EditCredentialDialog({ open, onOpenChange, credential }: EditCre
           {/* 卡片右缘对齐 X 图标右缘：图标距弹窗右边框 = right-4(16) + p-0.5(2) + border(1) = 19px。
               弹窗内边距 p-4 / sm:p-6，故外边距取 mr-0.5 / sm:-mr-1.5 时卡片恰好落在 19px。
               滚动条整体隐藏（无槽位），滚动仍可用，各平台对齐口径一致 */}
-          <div className="mr-0.5 space-y-5 overflow-y-auto flex-1 py-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:-mr-1.5">
+          <div className="mr-0.5 min-h-0 space-y-5 overflow-y-auto overscroll-contain flex-1 py-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:-mr-1.5">
             {/* 核心凭据 */}
             <Section icon={KeyRound} title={t('credentials.sectionCore')}>
               {/* 昵称是本地备注名而非账号固有信息，允许反复编辑 */}
@@ -556,7 +556,7 @@ export function EditCredentialDialog({ open, onOpenChange, credential }: EditCre
           </div>
 
           {/* 与卡片同口径：按钮右缘同样落在 X 图标右缘 19px 处 */}
-          <DialogFooter className="mr-0.5 pt-4 sm:-mr-1.5">
+          <DialogFooter className="mr-0.5 shrink-0 pt-4 sm:-mr-1.5">
             <Button
               type="button"
               variant="outline"

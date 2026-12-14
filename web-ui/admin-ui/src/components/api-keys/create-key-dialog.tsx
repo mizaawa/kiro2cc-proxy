@@ -127,7 +127,7 @@ export function CreateKeyDialog({
   return (
     <Dialog open={open} onOpenChange={(next) => !isCreating && onOpenChange(next)}>
       <DialogContent
-        className="flex max-h-[88vh] flex-col gap-0 overflow-hidden rounded-[14px] p-0 sm:max-w-[540px] sm:p-0"
+        className="flex max-h-[88vh] flex-col gap-0 overflow-hidden rounded-[14px] p-0 supports-[height:100dvh]:max-h-[88dvh] sm:max-w-[540px] sm:p-0"
         onEscapeKeyDown={(e) => {
           if (createCredDropdownOpen) {
             e.preventDefault()
@@ -148,7 +148,7 @@ export function CreateKeyDialog({
         </DialogHeader>
 
         <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col">
-          <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-5 py-3.5 [scrollbar-width:none] sm:px-6 [&::-webkit-scrollbar]:hidden">
+          <div className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain px-5 py-3.5 sm:px-6">
             <KeyNameSection
               inputId="create-key-name"
               autoFocus

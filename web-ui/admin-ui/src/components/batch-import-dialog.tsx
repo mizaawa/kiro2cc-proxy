@@ -513,8 +513,9 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
         onOpenChange(newOpen)
       }}
     >
-      <DialogContent className="sm:max-w-2xl max-h-[80vh] flex flex-col">
-        <DialogHeader>
+      {/* 标题与底部按钮固定，中间主体区滚动；高度按可见视口（dvh）计算，手机地址栏展开时也不溢出 */}
+      <DialogContent className="flex max-h-[80vh] supports-[height:100dvh]:max-h-[80dvh] flex-col overflow-hidden sm:max-w-2xl">
+        <DialogHeader className="shrink-0">
           {/* 窄屏徽章过长会顶到右上角绝对定位的关闭按钮：允许换行并为按钮预留宽度 */}
           <DialogTitle className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 pr-7">
             {t('credentials.batchImportDialogTitle')}
@@ -524,14 +525,14 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
           </DialogTitle>
         </DialogHeader>
 
-        <div className="flex-1 overflow-y-auto space-y-4 pb-4">
+        <div className="-mx-1 min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-1 pb-4">
           <div className="space-y-2">
-            {/* 快捷工具栏 */}
-            <div className="flex items-center justify-between">
+            {/* 快捷工具栏：窄屏（手机 / 英文长文案）放不下时换行，不再横向撑出弹窗 */}
+            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
               <label className="text-[11.5px] font-medium text-ink-2">
                 {t('credentials.jsonFormatAccountsLabel')}
               </label>
-              <div className="flex items-center gap-1">
+              <div className="flex flex-wrap items-center gap-1">
                 <Button
                   type="button"
                   variant="ghost"
@@ -585,7 +586,7 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
                 onChange={(e) => setJsonInput(e.target.value)}
                 disabled={importing}
                 spellCheck={false}
-                className="h-[250px] w-full resize-none rounded-[8px] bg-transparent px-3 py-2.5 font-mono text-[12px] leading-[1.6] text-ink outline-none placeholder:text-ink-3 disabled:cursor-not-allowed disabled:opacity-50"
+                className="h-[200px] w-full resize-none rounded-[8px] bg-transparent px-3 py-2.5 font-mono text-[12px] leading-[1.6] text-ink outline-none placeholder:text-ink-3 disabled:cursor-not-allowed disabled:opacity-50 sm:h-[250px]"
               />
 
               {/* 拖拽悬停覆盖层 */}
@@ -642,7 +643,7 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
               </div>
 
               {/* 统计 */}
-              <div className="flex gap-4 text-sm">
+              <div className="flex flex-wrap gap-x-4 gap-y-1 text-sm">
                 <span className="text-ok">
                   ✓ {t('credentials.statSuccessLabel')}: {results.filter(r => r.status === 'verified').length}
                 </span>
@@ -667,8 +668,8 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
                     <div className="flex items-start gap-3">
                       {getStatusIcon(result.status)}
                       <div className="flex-1 min-w-0">
-                        <div className="flex items-center gap-2">
-                          <span className="text-sm font-medium">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                          <span className="min-w-0 break-all text-sm font-medium">
                             {result.email || t('credentials.accountFallbackName', { id: result.index })}
                           </span>
                           <span className="text-[11px] text-ink-3">
@@ -681,7 +682,7 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
                           </div>
                         )}
                         {result.error && (
-                          <div className="mt-1 text-[11px] text-danger">
+                          <div className="mt-1 break-words text-[11px] text-danger">
                             {result.error}
                           </div>
                         )}
@@ -694,7 +695,7 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
           )}
         </div>
 
-        <DialogFooter className="sm:justify-between">
+        <DialogFooter className="shrink-0 sm:justify-between">
           <Button
             type="button"
             variant="outline"

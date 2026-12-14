@@ -230,11 +230,11 @@ export function EventLogPage({
           if (!open) setSelectedBody(null)
         }}
       >
-        <DialogContent className="flex max-h-[80vh] max-w-2xl flex-col">
+        <DialogContent className="flex max-h-[80vh] supports-[height:100dvh]:max-h-[80dvh] max-w-2xl flex-col overflow-hidden">
           <DialogHeader>
             <DialogTitle>{t('logs.fullResponseTitle')}</DialogTitle>
           </DialogHeader>
-          <pre className="flex-1 overflow-y-auto whitespace-pre-wrap break-all rounded-[8px] border border-transparent bg-surface-2 p-3 font-mono text-[11.5px] leading-[1.55] text-ink-2">
+          <pre className="min-h-0 flex-1 overflow-y-auto overscroll-contain whitespace-pre-wrap break-all rounded-[8px] border border-transparent bg-surface-2 p-3 font-mono text-[11.5px] leading-[1.55] text-ink-2">
             {selectedBody}
           </pre>
         </DialogContent>

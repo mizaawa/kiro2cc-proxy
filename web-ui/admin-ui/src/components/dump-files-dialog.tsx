@@ -193,7 +193,7 @@ export function DumpFilesDialog({ open, onOpenChange }: DumpFilesDialogProps) {
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex max-h-[90vh] w-[calc(100%-2rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-[720px] sm:p-0">
+      <DialogContent className="flex max-h-[90vh] supports-[height:100dvh]:max-h-[90dvh] w-[calc(100%-2rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-[720px] sm:p-0">
         <DialogHeader className="flex shrink-0 flex-col gap-1 border-b-[0.5px] border-hairline px-[22px] pb-4 pt-5 text-left">
           <DialogTitle className="text-[17px] font-semibold tracking-tight text-ink">
             {t('dumpFiles.dialogTitle')}

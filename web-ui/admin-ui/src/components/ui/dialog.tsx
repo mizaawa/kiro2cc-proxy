@@ -38,6 +38,11 @@ const DialogContent = React.forwardRef<
       className={cn(
         // 设计稿面板：14px 圆角 + surface 底 + hairline 边 + shadow-pop
         'fixed left-[50%] top-[50%] z-50 grid w-[calc(100%-2rem)] max-w-lg translate-x-[-50%] translate-y-[-50%] gap-4 rounded-[14px] border border-transparent bg-glass-pop p-4 shadow-pop sm:p-6',
+        // 视口兜底：面板高度不超过可见视口（dvh 随移动端地址栏伸缩），内容超出时在面板内滚动，
+        // 不再溢出屏幕导致顶部标题或底部按钮够不着。内容未超高的弹窗视觉不变。
+        // 分区布局的弹窗传 overflow-hidden 并让主体区 min-h-0 flex-1 overflow-y-auto；
+        // 内含绝对定位浮层（如 DatePicker）或自带缩放（图片查看器）的弹窗传 overflow-visible。
+        'max-h-[calc(100dvh-2rem)] overflow-y-auto overscroll-contain',
         'data-[state=open]:animate-dialog-in data-[state=closed]:animate-dialog-out motion-reduce:data-[state=open]:animate-none motion-reduce:data-[state=closed]:animate-none',
         className
       )}
