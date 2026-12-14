@@ -30,8 +30,8 @@ import {
   useUpdateCredential,
 } from '@/hooks/use-credentials'
 import { useNowTick } from '@/hooks/use-now-tick'
-import { ACCOUNT_STATE_VISUAL, accountLabel, deriveAccountState } from '@/lib/account-state'
-import { formatCredits, localeTag } from '@/lib/locale'
+import { ACCOUNT_STATE_VISUAL, accountLabel, type AccountState } from '@/lib/account-state'
+import { formatAgo, formatCredits, localeTag } from '@/lib/locale'
 import { formatQuotaResetCountdown, isValidResetTimestamp } from '@/lib/quota-reset'
 import { extractErrorMessage, getSubscriptionColor } from '@/lib/utils'
 import type { BalanceResponse, CredentialStatusItem } from '@/types/api'
@@ -41,17 +41,10 @@ const RPM_DANGER = 10
 
 const pad2 = (n: number) => String(n).padStart(2, '0')
 
-/** 相对时间：全项目唯一实现，口径沿用改版前的账号卡片 */
+/** 账号相对时间：保留先取当前时间、再解析日期的顺序。 */
 function formatLastUsed(lastUsedAt: string, t: TFunction): string {
-  const diff = Date.now() - new Date(lastUsedAt).getTime()
-  if (diff < 0) return t('credentials.justNow')
-  const seconds = Math.floor(diff / 1000)
-  if (seconds < 60) return t('credentials.secondsAgo', { count: seconds })
-  const minutes = Math.floor(seconds / 60)
-  if (minutes < 60) return t('credentials.minutesAgo', { count: minutes })
-  const hours = Math.floor(minutes / 60)
-  if (hours < 24) return t('credentials.hoursAgo', { count: hours })
-  return t('credentials.daysAgo', { count: Math.floor(hours / 24) })
+  const nowMs = Date.now()
+  return formatAgo(new Date(lastUsedAt).getTime(), t, nowMs)
 }
 
 /** 绝对时间小字（设计稿 `今天 17:56` / `08-10 14:22`）：跨年退化为整日期，避免误读 */
@@ -64,6 +57,7 @@ function formatAbsolute(date: Date, t: TFunction): string {
 }
 
 export interface AccountRowProps {
+  state: AccountState
   credential: CredentialStatusItem
   /** 表格展示序号（页内连续行号，与底层 ID 分离） */
   sequence: number
@@ -86,6 +80,7 @@ export interface AccountRowProps {
 
 /** 账号表格行（设计稿 tbody tr）：10 列 = 选择框 / ID / 账号 / 状态 / 套餐 / 额度 / 调用 / RPM / 最后调用 / 操作 */
 export function AccountRow({
+  state,
   credential,
   sequence,
   balance,
@@ -101,7 +96,6 @@ export function AccountRow({
   onRefetchBalance,
 }: AccountRowProps) {
   const { t } = useTranslation()
-  const state = deriveAccountState(credential, balance !== null)
   const visual = ACCOUNT_STATE_VISUAL[state]
   const label = accountLabel(credential)
   const displayName = credential.nickname || t('credentials.accountFallbackName', { id: credential.id })

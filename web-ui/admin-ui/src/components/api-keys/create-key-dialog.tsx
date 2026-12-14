@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Harllan He. Licensed under MIT.
 // 创建 API Key 对话框
 import { useTranslation } from 'react-i18next'
-import { AlertTriangle, Clock, DatabaseZap, Infinity as InfinityIcon, KeyRound, RefreshCw, Shield } from 'lucide-react'
+import { AlertTriangle, Clock, Infinity as InfinityIcon, KeyRound, RefreshCw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import {
@@ -19,7 +19,9 @@ import {
   KeyAccountSection,
   KeyNameSection,
   KeyQuotaFields,
-  KeySection,
+  KEY_FORM_BODY,
+  KEY_FORM_HEADER,
+  KEY_FORM_ICON,
   LimitModeSwitch,
   OutcomeBanner,
   PRESET_TILE_ACTIVE,
@@ -135,20 +137,18 @@ export function CreateKeyDialog({
           }
         }}
       >
-        <DialogHeader className="shrink-0 border-b-[0.5px] border-hairline px-5 pt-4 pb-3 text-left sm:px-6 sm:pt-4 sm:pb-3.5">
-          <div className="flex items-center gap-2.5 pr-6">
-            <span className="grid size-[34px] shrink-0 place-items-center rounded-[9px] bg-brand-soft text-brand">
-              <KeyRound className="size-4" aria-hidden="true" />
-            </span>
-            <DialogTitle className="text-[17px] font-semibold tracking-tight text-ink">
-              {t('apiKeys.createDialogTitle')}
-            </DialogTitle>
-          </div>
+        <DialogHeader className={KEY_FORM_HEADER}>
+          <span className={KEY_FORM_ICON}>
+            <KeyRound className="size-5" aria-hidden="true" />
+          </span>
+          <DialogTitle className="text-[17px] font-semibold tracking-tight text-ink">
+            {t('apiKeys.createDialogTitle')}
+          </DialogTitle>
           <DialogDescription>{t('apiKeys.createDialogDesc')}</DialogDescription>
         </DialogHeader>
 
         <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col">
-          <div className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain px-5 py-3.5 sm:px-6">
+          <div className={KEY_FORM_BODY}>
             <KeyNameSection
               inputId="create-key-name"
               autoFocus
@@ -158,7 +158,7 @@ export function CreateKeyDialog({
               disabled={isCreating}
             />
 
-            <KeySection icon={Shield} title={t('apiKeys.sectionAccessLimits')}>
+            <section aria-label={t('apiKeys.sectionAccessLimits')} className="space-y-3.5">
               <LimitModeSwitch value={newMode} onChange={setNewMode} disabled={isCreating} />
 
               {newMode === 'date' ? (
@@ -167,7 +167,7 @@ export function CreateKeyDialog({
                     <div
                       role="radiogroup"
                       aria-label={t('apiKeys.validityLabel')}
-                      className="grid grid-cols-2 gap-1.5 sm:grid-cols-4"
+                      className="grid grid-cols-2 gap-2 sm:grid-cols-4"
                     >
                       {QUICK_DURATION_OPTIONS.map((opt) => {
                         const active = newDuration === opt.value && newDurationUnit === opt.unit
@@ -203,7 +203,7 @@ export function CreateKeyDialog({
                     </div>
 
                     {newDuration !== null && (
-                      <div className="mt-2.5 flex items-center justify-between gap-3">
+                      <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
                         <span className="shrink-0 text-[11.5px] font-medium text-ink-2">
                           {t('apiKeys.customDurationLabel')}
                         </span>
@@ -231,12 +231,12 @@ export function CreateKeyDialog({
                   </Field>
 
                   {newDuration === null ? (
-                    <OutcomeBanner tone="brand" icon={InfinityIcon}>
+                    <OutcomeBanner tone="hint" icon={InfinityIcon}>
                       {t('apiKeys.neverExpiresDetail')}
                     </OutcomeBanner>
                   ) : typeof newDuration === 'number' && newDuration >= 1 ? (
-                    <OutcomeBanner tone="brand" icon={Clock}>
-                      {t('apiKeys.activatesAfterFirstUseDetail', {
+                    <OutcomeBanner tone="hint" icon={Clock}>
+                      {t('apiKeys.expiresAfterCreationDetail', {
                         value: newDuration,
                         unit: formatUnitWord(newDuration, newDurationUnit, t),
                       })}
@@ -258,16 +258,16 @@ export function CreateKeyDialog({
                   disabled={isCreating}
                 />
               )}
-            </KeySection>
+            </section>
 
             {/* 缓存策略：默认透传；选中缓存配置后该 Key 出站缓存用量按配置改写 */}
-            <KeySection icon={DatabaseZap} title={t('apiKeys.sectionCacheReport')}>
+            <section aria-label={t('apiKeys.sectionCacheReport')}>
               <CacheStrategyPicker
                 profiles={cacheProfiles}
                 value={newCacheProfileId}
                 onChange={setNewCacheProfileId}
               />
-            </KeySection>
+            </section>
 
             <KeyAccountSection
               credentials={credentials}
@@ -287,12 +287,13 @@ export function CreateKeyDialog({
             <Button
               type="button"
               variant="outline"
+              className="min-w-[72px]"
               onClick={() => onOpenChange(false)}
               disabled={isCreating}
             >
               {t('common.cancel')}
             </Button>
-            <Button type="submit" disabled={!canSubmit}>
+            <Button type="submit" className="min-w-[88px]" disabled={!canSubmit}>
               {isCreating && <RefreshCw className="animate-spin" aria-hidden="true" />}
               {isCreating ? t('apiKeys.creatingButton') : t('apiKeys.createConfirmButton')}
             </Button>

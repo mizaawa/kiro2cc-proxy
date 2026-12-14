@@ -5,8 +5,7 @@
 //! 性能与并发安全优化：
 //! - 内存维护 `SHA-256(key) -> idx` 与 `id -> idx` 双哈希索引 + `constant_time_eq` 二次核验，
 //!   鉴权从 O(N) 线性扫描升级为 O(1) 恒定时间查找；
-//! - `ApiKeyAuthResult::Valid` 携带 `needs_activation`，`activate_key` 读锁快路径短路，
-//!   彻底消除每个代理请求抢占全局排他写锁的并发瓶颈；
+//! - 带有效期的 Key 创建即激活（旧版待激活 Key 在 `load` 时迁移），认证路径不写盘、不抢写锁；
 //! - `save_lock` 串行化 + `atomic_write`（含 `ensure_parent_dir`）根治并发裸写覆盖与默认相对路径写盘失败；
 //! - `duration_days` 边界校验 + `checked_add_signed` 根治 `DateTime + Duration` 溢出 Panic。
 
@@ -96,11 +95,11 @@ pub struct ApiKey {
     /// 额度计量单位（"usd" | "credits"），默认 "usd" 保持向后兼容
     #[serde(default = "default_limit_unit")]
     pub limit_unit: String,
-    /// 有效期天数（懒激活模式），首次使用后才开始计时
+    /// 有效期天数（创建即起算）
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_days: Option<f64>,
-    /// 首次使用激活时间
+    /// 激活时间（创建时写入；永不过期 Key 为 None）
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub activated_at: Option<DateTime<Utc>>,
@@ -135,7 +134,7 @@ impl ApiKey {
         bound_credential_ids: Option<Vec<u64>>,
         cache_profile_id: Option<String>,
     ) -> Self {
-        Self {
+        let mut api_key = Self {
             id,
             key: generate_api_key(),
             name,
@@ -148,25 +147,38 @@ impl ApiKey {
             activated_at: None,
             bound_credential_ids,
             cache_profile_id,
-        }
+        };
+        // 创建即激活：duration_days 有值时从当前时刻起算有效期
+        api_key.activate();
+        api_key
     }
 
-    /// 是否处于待激活状态（配置了 `duration_days` 但尚未首次使用）
-    #[inline]
-    pub fn needs_activation(&self) -> bool {
-        self.duration_days.is_some() && self.activated_at.is_none()
+    /// 激活 key：设置 activated_at 并计算 expires_at。
+    /// 无有效期（永不过期）、已激活或有效期非法时不做任何改动并返回 false。
+    pub fn activate(&mut self) -> bool {
+        if self.activated_at.is_some() {
+            return false;
+        }
+        let Some(duration) = self.duration_days.and_then(duration_from_days) else {
+            return false;
+        };
+        let now = Utc::now();
+        let Some(expires_at) = now.checked_add_signed(duration) else {
+            return false;
+        };
+        self.activated_at = Some(now);
+        self.expires_at = Some(expires_at);
+        true
     }
 
     /// 检查是否已过期
-    /// 非法存量有效期始终视为过期，合法待激活 Key 在首次使用时开始计时。
+    /// 非法存量有效期始终视为过期。
     pub fn is_expired(&self) -> bool {
-        if let Some(days) = self.duration_days {
-            if duration_from_days(days).is_none() {
-                return true;
-            }
-            if self.activated_at.is_none() {
-                return false;
-            }
+        if self
+            .duration_days
+            .is_some_and(|days| duration_from_days(days).is_none())
+        {
+            return true;
         }
         self.expires_at
             .map(|exp| Utc::now() >= exp)
@@ -196,8 +208,6 @@ pub enum ApiKeyAuthResult {
         bound_credential_ids: Option<Vec<u64>>,
         /// 缓存策略：选用的出站缓存配置 ID，None 表示透传
         cache_profile_id: Option<String>,
-        /// 是否需要执行首次使用懒激活（绝大多数请求为 false，可完全跳过写锁）
-        needs_activation: bool,
     },
     /// Key 已被禁用
     Disabled,
@@ -348,7 +358,7 @@ impl ApiKeyManager {
     /// 从文件加载，文件不存在则创建空列表
     pub fn load<P: AsRef<Path>>(path: P) -> anyhow::Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let keys: Vec<ApiKey> = if path.exists() {
+        let mut keys: Vec<ApiKey> = if path.exists() {
             let content = fs::read_to_string(&path)?;
             if content.trim().is_empty() {
                 Vec::new()
@@ -363,6 +373,15 @@ impl ApiKeyManager {
         let persisted = Self::load_id_counter_from_path(&path);
         let seed = max_existing.max(persisted);
 
+        // 存量迁移：旧版本创建后从未使用过的「待激活」Key（duration_days 有值但
+        // activated_at 为空）在此统一激活，从升级时刻起算有效期。
+        let mut migrated = false;
+        for key in keys.iter_mut() {
+            if key.duration_days.is_some() && key.activated_at.is_none() && key.activate() {
+                migrated = true;
+            }
+        }
+
         let manager = Self {
             store: RwLock::new(KeyStore::from_vec(keys)),
             file_path: path,
@@ -371,6 +390,15 @@ impl ApiKeyManager {
 
         // 无条件落盘，自愈缺失/损坏的计数器文件（存量部署首次运行即走此路径）
         manager.seed_id_counter_at_least(seed);
+
+        // 迁移结果落盘；否则每次启动都按当时时间重算，待激活 Key 将永不过期
+        if migrated {
+            let _writer = manager.save_lock.lock();
+            let store = manager.store.read();
+            if let Err(e) = manager.save_snapshot(store.keys.iter()) {
+                tracing::warn!("迁移待激活 API Key 失败: {}", e);
+            }
+        }
 
         Ok(manager)
     }
@@ -452,7 +480,6 @@ impl ApiKeyManager {
                         limit_unit: Arc::clone(&meta.limit_unit),
                         bound_credential_ids: api_key.bound_credential_ids.clone(),
                         cache_profile_id: api_key.cache_profile_id.clone(),
-                        needs_activation: api_key.needs_activation(),
                     }
                 }
             }
@@ -472,7 +499,6 @@ impl ApiKeyManager {
                 limit_unit: Arc::clone(&meta.limit_unit),
                 bound_credential_ids: api_key.bound_credential_ids.clone(),
                 cache_profile_id: api_key.cache_profile_id.clone(),
-                needs_activation: api_key.needs_activation(),
             },
             None => ApiKeyAuthResult::NotFound,
         }
@@ -570,11 +596,11 @@ impl ApiKeyManager {
                 Some(new_days) => {
                     let extension = duration_from_days(new_days)
                         .ok_or_else(|| InvalidKeyParameters("durationDays 超出合法范围".into()))?;
-                    // 待激活 = duration_days 有值但从未激活；永不过期 key 从未走 activate()，
-                    // activated_at 为 None 但一直在正常使用，不能误判为待激活
-                    let currently_pending = api_key.needs_activation();
-                    if !currently_pending && api_key.is_active() && api_key.expires_at.is_some() {
-                        // 活跃 Key（有到期时间）：在当前到期时间上增量续期
+                    // 仅启用中且未过期的 Key 增量续期；已禁用 Key 一律从当前时刻重算，
+                    // 与前端 computeEditedExpiryPreview 的 activate_now 预览保持一致。
+                    // is_active() 不校验 enabled，必须显式判断，否则禁用期间计时白跑。
+                    if api_key.enabled && api_key.is_active() && api_key.expires_at.is_some() {
+                        // 启用中且有到期时间：在当前到期时间上增量续期
                         let new_expires = api_key
                             .expires_at
                             .unwrap()
@@ -589,9 +615,8 @@ impl ApiKeyManager {
                         let total_days = total_ms as f64 / 86_400_000.0;
                         validate_api_key_params(Some(total_days), None, None)?;
                         api_key.duration_days = Some(total_days);
-                    } else if !currently_pending && api_key.enabled && !api_key.is_expired() {
-                        // 生效中的永不过期 key（activated_at 为 None 但在使用）：立即激活。
-                        // disabled 的 key 不激活，保持待激活，重新启用后首次使用再计时
+                    } else {
+                        // 已过期 / 已禁用 / 生效中的永不过期 Key：从当前时刻起算新有效期
                         let now = Utc::now();
                         let new_expires = now
                             .checked_add_signed(extension)
@@ -599,11 +624,6 @@ impl ApiKeyManager {
                         api_key.duration_days = Some(new_days);
                         api_key.activated_at = Some(now);
                         api_key.expires_at = Some(new_expires);
-                    } else {
-                        // 已过期或待激活：重置为待激活状态
-                        api_key.duration_days = Some(new_days);
-                        api_key.activated_at = None;
-                        api_key.expires_at = None;
                     }
                 }
                 None => {
@@ -638,50 +658,6 @@ impl ApiKeyManager {
         }
         self.save_snapshot(store.keys.iter().filter(|k| k.id != id))?;
         Ok(RwLockUpgradableReadGuard::upgrade(store).remove_by_id(id))
-    }
-
-    /// 激活指定 key（幂等操作）
-    /// 先走读锁 O(1) 快路径，已激活或非懒激活模式的 key 零写锁直接返回。
-    pub fn activate_key(&self, id: u32) -> anyhow::Result<()> {
-        let check = |key: &ApiKey| -> anyhow::Result<bool> {
-            anyhow::ensure!(key.enabled && !key.is_expired(), "Key 已禁用或过期");
-            Ok(key.needs_activation())
-        };
-        {
-            let store = self.store.read();
-            if !check(
-                store
-                    .find_by_id(id)
-                    .ok_or_else(|| anyhow::anyhow!("Key 不存在"))?,
-            )? {
-                return Ok(());
-            }
-        }
-        let _writer = self.save_lock.lock();
-        // 等待持久化期间允许其他请求鉴权。写盘成功后才发布激活状态。
-        let store = self.store.upgradable_read();
-        let &idx = store
-            .by_id
-            .get(&id)
-            .ok_or_else(|| anyhow::anyhow!("Key 不存在"))?;
-        let key = &store.keys[idx];
-        if !check(key)? {
-            return Ok(());
-        }
-        let duration = key
-            .duration_days
-            .and_then(duration_from_days)
-            .ok_or_else(|| anyhow::anyhow!("Key 有效期非法"))?;
-        let now = Utc::now();
-        let mut activated = key.clone();
-        activated.expires_at = Some(
-            now.checked_add_signed(duration)
-                .ok_or_else(|| anyhow::anyhow!("激活时间超出合法范围"))?,
-        );
-        activated.activated_at = Some(now);
-        self.save_replacement(&store, idx, &activated)?;
-        RwLockUpgradableReadGuard::upgrade(store).keys[idx] = activated;
-        Ok(())
     }
 
     /// 删除缓存配置后调用：把选用该配置的 key 改回透传，返回受影响的 key 数
@@ -760,7 +736,6 @@ mod tests {
         let key = mgr
             .create("active".into(), None, None, None, Some(1.0), None, None)
             .unwrap();
-        mgr.activate_key(key.id).unwrap();
         let original_expiry = mgr.get_by_id(key.id).unwrap().expires_at.unwrap();
         let renew = || {
             mgr.update(
@@ -909,8 +884,9 @@ mod tests {
         assert!(expires >= expected_lo && expires <= expected_hi);
     }
 
+    /// 禁用中的 key 设置有效期也立即激活（不再保留懒激活语义）
     #[test]
-    fn test_update_duration_on_disabled_never_expiring_key_stays_pending() {
+    fn test_update_duration_on_disabled_key_activates_immediately() {
         let dir = TempDirGuard::new();
         let mgr = ApiKeyManager::load(dir.keys_path()).unwrap();
         let key = create_key(&mgr, "k1");
@@ -930,6 +906,7 @@ mod tests {
             .unwrap();
         assert!(disabled.activated_at.is_none());
 
+        let before = Utc::now();
         let updated = mgr
             .update(
                 key.id,
@@ -944,45 +921,151 @@ mod tests {
             )
             .unwrap()
             .unwrap();
+        let after = Utc::now();
 
         assert_eq!(updated.duration_days, Some(7.0));
         assert!(
-            updated.activated_at.is_none(),
-            "disabled 的 key 不应被立即激活"
+            updated.activated_at.is_some(),
+            "禁用 key 设有效期也应立即激活"
         );
-        assert!(updated.expires_at.is_none());
-        assert!(!updated.is_active());
+        let expires = updated.expires_at.unwrap();
+        let expected_lo = before + chrono::Duration::milliseconds((7.0 * 86_400_000.0) as i64);
+        let expected_hi = after + chrono::Duration::milliseconds((7.0 * 86_400_000.0) as i64);
+        assert!(expires >= expected_lo && expires <= expected_hi);
     }
 
+    /// 回归测试：已禁用但未过期的 Key 续期不得在原到期时间上累加，
+    /// 否则与前端 activate_now 预览（从保存时刻起算）矛盾
     #[test]
-    fn test_update_duration_on_pending_key_stays_pending() {
+    fn test_update_duration_on_disabled_unexpired_key_starts_from_now() {
         let dir = TempDirGuard::new();
         let mgr = ApiKeyManager::load(dir.keys_path()).unwrap();
+        // 创建 7 天有效期的 Key（创建即激活，expires_at = now + 7d）
+        let key = mgr
+            .create("k1".to_string(), None, None, None, Some(7.0), None, None)
+            .unwrap();
+        assert!(key.activated_at.is_some() && key.expires_at.is_some());
+        // 禁用（此时仍在有效期内）
+        let disabled = mgr
+            .update(
+                key.id,
+                None,
+                Some(false),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            !disabled.enabled && !disabled.is_expired(),
+            "应为禁用未过期状态"
+        );
+
+        let before = Utc::now();
+        let updated = mgr
+            .update(
+                key.id,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(Some(30.0)),
+                None,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        let after = Utc::now();
+
+        // 应从 now 起算 30 天，而非原到期时间 + 30 天
+        let expires = updated.expires_at.unwrap();
+        let expected_lo = before + chrono::Duration::milliseconds((30.0 * 86_400_000.0) as i64);
+        let expected_hi = after + chrono::Duration::milliseconds((30.0 * 86_400_000.0) as i64);
+        assert!(
+            expires >= expected_lo && expires <= expected_hi,
+            "禁用 Key 续期应从当前时刻起算，实际 {:?}",
+            expires
+        );
+    }
+
+    /// 创建带有效期的 key 时立即激活，不再停靠待激活状态
+    #[test]
+    fn test_create_with_duration_activates_immediately() {
+        let dir = TempDirGuard::new();
+        let mgr = ApiKeyManager::load(dir.keys_path()).unwrap();
+
+        let before = Utc::now();
         let key = mgr
             .create("k1".to_string(), None, None, None, Some(3.0), None, None)
             .unwrap();
-        assert!(key.activated_at.is_none());
+        let after = Utc::now();
 
-        let updated = mgr
-            .update(
-                key.id,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(Some(7.0)),
-                None,
-                None,
-            )
-            .unwrap()
-            .unwrap();
+        assert!(key.activated_at.is_some(), "创建即激活");
+        assert!(key.is_active(), "应为活跃状态");
+        let expires = key.expires_at.unwrap();
+        let expected_lo = before + chrono::Duration::milliseconds((3.0 * 86_400_000.0) as i64);
+        let expected_hi = after + chrono::Duration::milliseconds((3.0 * 86_400_000.0) as i64);
+        assert!(expires >= expected_lo && expires <= expected_hi);
+    }
+
+    /// 永不过期的 key（无 duration_days）创建时不写入 activated_at
+    #[test]
+    fn test_create_without_duration_stays_never_expiring() {
+        let dir = TempDirGuard::new();
+        let mgr = ApiKeyManager::load(dir.keys_path()).unwrap();
+        let key = create_key(&mgr, "k1");
+
+        assert!(key.activated_at.is_none());
+        assert!(key.duration_days.is_none());
+        assert!(key.expires_at.is_none());
+        assert!(!key.is_expired());
+    }
+
+    /// 存量迁移：加载时把历史遗留的「待激活」key 统一激活并落盘
+    #[test]
+    fn test_load_migrates_legacy_pending_keys() {
+        let dir = TempDirGuard::new();
+        let path = dir.keys_path();
+        let legacy = serde_json::json!([{
+            "id": 7,
+            "key": "sk-legacypending",
+            "name": "legacy",
+            "enabled": true,
+            "createdAt": "2026-01-01T00:00:00Z",
+            "durationDays": 5.0
+        }]);
+        std::fs::write(&path, serde_json::to_string(&legacy).unwrap()).unwrap();
+
+        let before = Utc::now();
+        let mgr = ApiKeyManager::load(&path).unwrap();
+        let after = Utc::now();
+
+        let keys = mgr.list();
+        assert_eq!(keys.len(), 1);
+        let key = &keys[0];
+        assert!(key.activated_at.is_some(), "迁移后应已激活");
+        let activated = key.activated_at.unwrap();
         assert!(
-            updated.activated_at.is_none(),
-            "待激活 key 续期后应保持待激活"
+            activated >= before && activated <= after,
+            "应从升级时刻起算"
         );
-        assert!(updated.expires_at.is_none());
-        assert_eq!(updated.duration_days, Some(7.0));
+        let expires = key.expires_at.unwrap();
+        let expected_lo = before + chrono::Duration::milliseconds((5.0 * 86_400_000.0) as i64);
+        let expected_hi = after + chrono::Duration::milliseconds((5.0 * 86_400_000.0) as i64);
+        assert!(expires >= expected_lo && expires <= expected_hi);
+
+        // 迁移结果已落盘：重新加载不应再按新时刻重算
+        let reloaded = ApiKeyManager::load(&path).unwrap();
+        assert_eq!(
+            reloaded.list()[0].activated_at.unwrap(),
+            activated,
+            "迁移结果必须持久化，否则每次启动都续期"
+        );
     }
 
     /// 新建 key 默认透传；选用、清除与迁移都落盘，且旧版 api_keys.json（无该字段）可读

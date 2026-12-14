@@ -14,6 +14,7 @@ import { useApiKeys, useCreateApiKey, useUpdateApiKey, useDeleteApiKey, useAllUs
 import { CreateKeyDialog } from '@/components/api-keys/create-key-dialog'
 import { EditKeyDialog } from '@/components/api-keys/edit-key-dialog'
 import { PurgeDialog } from '@/components/api-keys/purge-dialog'
+import { ClientSetupDialog } from '@/components/api-keys/client-setup-dialog'
 import {
   deleteApiKey as deleteApiKeyApi,
   resetKeyUsage as resetKeyUsageApi,
@@ -70,6 +71,8 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
   const [currentPage, setCurrentPage] = useState(1)
   const [batching, setBatching] = useState(false)
   const [purgeDialogOpen, setPurgeDialogOpen] = useState(false)
+  /** 「使用密钥」弹窗的目标 Key；非空即打开 */
+  const [useKeyTarget, setUseKeyTarget] = useState<ApiKeyItem | null>(null)
   const [purging, setPurging] = useState(false)
   const [createCredDropdownOpen, setCreateCredDropdownOpen] = useState(false)
   const [editCredDropdownOpen, setEditCredDropdownOpen] = useState(false)
@@ -137,7 +140,6 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
   const getKeyStatus = (key: ApiKeyItem): KeyStatus => {
     if (!key.enabled) return 'disabled'
     if (key.expiresAt && new Date(key.expiresAt) <= new Date()) return 'expired'
-    if (key.durationDays != null && !key.activatedAt) return 'pending'
     return 'active'
   }
 
@@ -279,7 +281,7 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
       data.spendingLimit = editUnlimited ? null : parsedQuota
       data.limitUnit = editLimitUnit
       data.expiresAt = null // 清除过期时间
-      data.durationDays = null // 清除懒激活
+      data.durationDays = null // 清除有效期
     }
     data.boundCredentialIds = editBoundCredentialIds.length > 0 ? editBoundCredentialIds : null
     // 选了已删除的配置（后端已按透传处理）或改了选项时才提交，避免把 Key 意外改回透传
@@ -390,7 +392,6 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
   const statusCounts: Record<KeyStatusFilter, number> = {
     all: allKeys.length,
     active: 0,
-    pending: 0,
     disabled: 0,
     expired: 0,
   }
@@ -457,7 +458,6 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
   const statusSegments: SegmentedOption<KeyStatusFilter>[] = [
     { key: 'all', label: t('credentials.filterAll'), count: statusCounts.all },
     { key: 'active', label: t('apiKeys.statusActive'), pipClass: 'bg-ok', count: statusCounts.active },
-    { key: 'pending', label: t('apiKeys.statusPending'), pipClass: 'bg-brand', count: statusCounts.pending },
     { key: 'disabled', label: t('apiKeys.statusDisabled'), pipClass: 'bg-ink-3', count: statusCounts.disabled },
     { key: 'expired', label: t('apiKeys.statusExpired'), pipClass: 'bg-warn', count: statusCounts.expired },
   ]
@@ -562,11 +562,8 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
     void runBatch(ids, resetKeyUsageApi, 'apiKeys.toastBatchReset')
   }
 
-  /** 表格无独立到期列，把有效期/待激活说明降级为状态徽章的 title */
+  /** 表格无独立到期列，把有效期说明降级为状态徽章的 title */
   const statusTitleOf = (key: ApiKeyItem): string | undefined => {
-    if (key.durationDays != null && !key.activatedAt) {
-      return t('apiKeys.validityPending', { duration: formatDuration(key.durationDays) })
-    }
     if (key.durationDays != null && key.expiresAt) {
       return t('apiKeys.expiresWithDuration', {
         date: formatDate(key.expiresAt),
@@ -792,6 +789,7 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
             onCopy={() => copyToClipboard(apiKey.key, apiKey.id)}
             onImportClaude={() => handleImportToCcSwitch('claude', apiKey)}
             onImportCodex={() => handleImportToCcSwitch('codex', apiKey)}
+            onUseKey={() => setUseKeyTarget(apiKey)}
             onViewDetail={() => onViewDetail(apiKey)}
             onEdit={() => openEdit(apiKey)}
             onDelete={() => handleDelete(apiKey)}
@@ -885,7 +883,6 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
         credSearchQuery={credSearchQuery}
         setCredSearchQuery={setCredSearchQuery}
         unitLabel={unitLabel}
-        formatDuration={formatDuration}
         formatDate={formatDate}
         getKeyStatus={getKeyStatus}
         handleUpdate={handleUpdate}
@@ -901,6 +898,9 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
         handlePurge={handlePurge}
         purging={purging}
       />
+
+      {/* 使用密钥：按客户端生成接入配置 */}
+      <ClientSetupDialog apiKey={useKeyTarget} onClose={() => setUseKeyTarget(null)} />
     </div>
   )
 }

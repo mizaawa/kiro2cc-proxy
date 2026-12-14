@@ -2,7 +2,7 @@
 //! /v1/messages 端点主函数：接收 Anthropic 请求、直通流式转发至 Kiro，并提供请求体调试转储（dump_kiro_request_body）。
 
 use crate::anthropic::converter::{
-    ConversionError, additional_fields_skipped, convert_request, is_gpt_model, is_luna_model,
+    ConversionError, additional_fields_skipped, is_gpt_model, is_luna_model,
 };
 use crate::anthropic::middleware::{ApiKeyContext, AppState};
 use crate::anthropic::types::{ApiProtocol, ErrorResponse};
@@ -86,13 +86,18 @@ pub(crate) async fn post_messages_inner(
         message_count = %payload.messages.len(),
         "Received POST /v1/messages request"
     );
-    log_small_request_fingerprint(&payload, &headers);
-
     // 记录 RPM（全局 + per-API-Key）
     if let Some(rpm_tracker) = &state.rpm_tracker {
         let api_key_id = identity.as_ref().map(|ext| ext.0.id);
         rpm_tracker.record_request(api_key_id);
     }
+
+    if protocol == ApiProtocol::Anthropic
+        && let Err(e) = super::helpers::apply_preset(&mut payload.system, &mut payload.messages)
+    {
+        return e.into_response();
+    }
+    log_small_request_fingerprint(&payload, &headers);
 
     let bound_ids: Vec<u64> = identity
         .as_ref()
@@ -140,7 +145,7 @@ pub(crate) async fn post_messages_inner(
     }
 
     // 转换请求
-    let conversion_result = match convert_request(&payload) {
+    let conversion_result = match super::helpers::convert_messages(&payload) {
         Ok(result) => result,
         Err(e) => {
             let (error_type, message) = match &e {
@@ -230,6 +235,11 @@ pub(crate) async fn post_messages_inner(
                 body.clone(),
                 tenant,
                 kiro_model,
+                if protocol == ApiProtocol::Anthropic {
+                    crate::model::system_prompts::active()
+                } else {
+                    None
+                },
             )
             .await
         }
@@ -273,37 +283,42 @@ pub(crate) async fn post_messages_inner(
         payload.tools.as_ref().is_some_and(|t| !t.is_empty()),
         json_schema_requested,
     );
-    // 每请求仅此一条 thinking 状态日志（流式 token 转发阶段不再输出）。
-    // 双维度区分"客户端请求"与"实际生效"：
-    // - 请求：客户端是否携带 thinking（enabled/adaptive），未携带 = 关闭
-    // - 生效：请求开启且模型实际支持注入。判定顺序与真实生效链路一致：
-    //   luna 强制关闭（resolve_thinking_enabled）→ GPT 系走 reasoning.effort →
-    //   4.5 代际 / 第三方模型整体跳过字段（additional_fields_skipped）。
-    //   注意必须用 map_model 归一化后的规范名判定——payload.model 是客户端
-    //   原始名（如别名 "glm-4.6"），直接传谓词会判不准。
+    // 这里只记录客户端请求对应的控制路径，不代表账号裁决后的最终生效状态。
+    // 用规范模型名判断别名；文本回退仍由 provider 按实际选中账号保留或剥离。
     let requested = payload
         .thinking
         .as_ref()
         .map(|t| t.is_enabled())
         .unwrap_or(false);
-    let mapped_for_log = crate::anthropic::converter::map_model(&payload.model)
+    let mapped = crate::anthropic::converter::map_model(&payload.model)
         .unwrap_or_else(|| payload.model.clone());
-    let effective = if !requested {
-        "关闭"
-    } else if is_luna_model(&mapped_for_log) {
-        "不生效(luna不支持)"
-    } else if is_gpt_model(&mapped_for_log) {
-        "不生效(GPT系走reasoning.effort)"
-    } else if additional_fields_skipped(&mapped_for_log) {
-        "不生效(模型不支持该字段)"
+    let control = if !requested {
+        "客户端未请求"
+    } else if is_luna_model(&mapped) {
+        "无 thinking 控制(luna不支持)"
+    } else if payload.thinking.as_ref().is_some_and(|t| {
+        t.thinking_type == "enabled"
+            || (t.thinking_type == "adaptive"
+                && mapped.starts_with("claude-")
+                && additional_fields_skipped(&mapped))
+    }) {
+        if is_gpt_model(&mapped) {
+            "文本标签 + reasoning.effort"
+        } else {
+            "文本标签"
+        }
+    } else if is_gpt_model(&mapped) {
+        "reasoning.effort"
+    } else if additional_fields_skipped(&mapped) {
+        "无 thinking 控制(无原生字段或文本回退)"
     } else {
-        "开启"
+        "原生字段"
     };
     tracing::info!(
         model = %payload.model,
         request = if requested { "开启" } else { "关闭" },
-        effective,
-        "[THINKING] 深度思考状态"
+        control,
+        "[THINKING] 深度思考控制路径（账号裁决前）"
     );
     let input_tokens = token::count_all_tokens_with_prefix(
         payload.model.clone(),

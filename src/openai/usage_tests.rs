@@ -244,10 +244,15 @@ async fn openai_requests_reuse_committed_prefix_without_modifying_local_accounti
         let bytes = anthropic_request_bytes(body, true);
         let cache = std::sync::Arc::new(BreakpointCache::new(1, None));
         for cached in [false, true] {
-            let acc =
-                CacheAccounting::from_request(&cache, bytes.clone(), "key:1".into(), model.into())
-                    .await
-                    .unwrap();
+            let acc = CacheAccounting::from_request(
+                &cache,
+                bytes.clone(),
+                "key:1".into(),
+                model.into(),
+                None,
+            )
+            .await
+            .unwrap();
             let original = acc.usage_for(100);
             assert_eq!(
                 original.cache_read_input_tokens,

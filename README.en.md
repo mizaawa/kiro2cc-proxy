@@ -1060,6 +1060,7 @@ Features:
 - Adjust account priority
 - Check account balance
 - Reset account failure state
+- **Settings → System prompts → Manage prompts**: Save multiple presets and assign one per API key. Claude Code and Codex terminals and recognized official editor clients share the selection. It replaces all client system instructions on the next request. Choose **Default** to restore client prompts. Other clients are unaffected. Do not store secrets: remote token counting and full request dumps can include the preset.
 - **Documentation** page: client config generation (Claude Code / Codex CLI / OpenAI SDK / one-click CC Switch import), API reference and troubleshooting (examples auto-filled with the selected API key)
 
 **Admin API** (requires `x-api-key` or `Authorization: Bearer` header):
@@ -1067,6 +1068,7 @@ Features:
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/api/admin/credentials` | GET | List all accounts |
+| `/api/admin/system-prompt-presets` | GET / POST | Read presets and assignments / create, edit, delete or bind by API key (`presetId: null` unbinds) |
 | `/api/admin/credentials` | POST | Add an account |
 | `/api/admin/credentials/:id` | DELETE | Delete an account |
 | `/api/admin/credentials/:id/balance` | GET | Query balance |
@@ -1221,11 +1223,13 @@ This project is based on [kiro.rs](https://github.com/hank9999/kiro.rs). Thanks 
 Thanks to all the contributors of this project (in no particular order):
 
 - [jayus71](https://github.com/jayus71) — [#53](https://github.com/TsinHzl/kiro2cc-proxy/pull/53)
-- [fhy12130-afk](https://github.com/fhy12130-afk) — [#72](https://github.com/TsinHzl/kiro2cc-proxy/pull/72), [#50](https://github.com/TsinHzl/kiro2cc-proxy/pull/50)
+- [fhy12130-afk](https://github.com/fhy12130-afk) — [#82](https://github.com/TsinHzl/kiro2cc-proxy/pull/82), [#72](https://github.com/TsinHzl/kiro2cc-proxy/pull/72), [#50](https://github.com/TsinHzl/kiro2cc-proxy/pull/50)
 - [kosuke-zhang](https://github.com/kosuke-zhang) — [#28](https://github.com/TsinHzl/kiro2cc-proxy/pull/28)
 - [lqzhgood](https://github.com/lqzhgood) — [#37](https://github.com/TsinHzl/kiro2cc-proxy/pull/37), [#35](https://github.com/TsinHzl/kiro2cc-proxy/pull/35), [#33](https://github.com/TsinHzl/kiro2cc-proxy/pull/33)
 - [xhsngdsan](https://github.com/xhsngdsan)
 - [zbjincheng](https://github.com/zbjincheng) — [#75](https://github.com/TsinHzl/kiro2cc-proxy/pull/75), [#41](https://github.com/TsinHzl/kiro2cc-proxy/pull/41)
+- [legendtang](https://github.com/legendtang) — [#83](https://github.com/TsinHzl/kiro2cc-proxy/pull/83)
+- [Lijuan869](https://github.com/Lijuan869) — [#80](https://github.com/TsinHzl/kiro2cc-proxy/pull/80)
 
 **Thanks** — the following issues directly drove critical fixes:
 
@@ -1239,5 +1243,7 @@ Thanks to all the contributors of this project (in no particular order):
 - [RecordingTheSmile](https://github.com/RecordingTheSmile) — [#44](https://github.com/TsinHzl/kiro2cc-proxy/issues/44)
 - [zbjincheng](https://github.com/zbjincheng) — [#70](https://github.com/TsinHzl/kiro2cc-proxy/issues/70), [#59](https://github.com/TsinHzl/kiro2cc-proxy/issues/59)
 - [tokenflows-org](https://github.com/tokenflows-org) — [#74](https://github.com/TsinHzl/kiro2cc-proxy/issues/74)
+- [lqzhgood](https://github.com/lqzhgood) — [#71](https://github.com/TsinHzl/kiro2cc-proxy/issues/71)
+- [Carmenzr](https://github.com/Carmenzr) — [#78](https://github.com/TsinHzl/kiro2cc-proxy/issues/78)
 
 > Thanks to everyone who has filed issues, shared feedback, and joined the discussions — you keep making this project better.

@@ -18,8 +18,8 @@ pub(crate) fn is_gpt_model(model_id: &str) -> bool {
 ///    逐模型实测，按惯例并入；minimax-m2.1 为对照组，不跳过。
 ///
 /// GPT 系不在此列：已改为发送 `reasoning.effort` 独立结构（见 `fields.rs`）。
-/// converter 侧 `build_additional_model_request_fields` 与 provider 侧
-/// thinking adaptive 注入共用本谓词，避免排除条件双份硬编码漂移。
+/// converter 侧字段构造、Claude 4.5 adaptive 文本回退与 provider 侧
+/// 原生 thinking 注入共用本谓词，避免排除条件硬编码漂移。
 pub(crate) fn additional_fields_skipped(model_id: &str) -> bool {
     // "4.5" 代际（sonnet/opus/haiku）被 Kiro 后端拒绝该字段
     if model_id.ends_with("4.5") {
@@ -132,13 +132,18 @@ pub(super) fn generate_thinking_prefix(req: &MessagesRequest, model_id: &str) ->
     }
 
     if let Some(t) = &req.thinking {
-        if t.thinking_type == "enabled" {
+        // 4.5 代际拒绝原生字段，adaptive 复用 enabled 文本协议，避免丢失思考控制。
+        if t.thinking_type == "enabled"
+            || (t.thinking_type == "adaptive"
+                && model_id.starts_with("claude-")
+                && additional_fields_skipped(model_id))
+        {
             return Some(format!(
                 "<thinking_mode>enabled</thinking_mode><max_thinking_length>{}</max_thinking_length>",
                 t.budget_tokens
             ));
         } else if t.thinking_type == "adaptive" {
-            // adaptive 模式不注入任何 thinking 标签到 system 消息：
+            // 其余 adaptive 请求不注入 thinking 标签到 system 消息：
             // Kiro CLI 不注入这些标签，让 Kiro 后端用自身默认行为控制 thinking。
             // 此前注入 <thinking_mode>adaptive</thinking_mode> 会触发 Kiro 后端
             // 额外的 thinking 调度路径，显著增加 TTFB（实测根因）。

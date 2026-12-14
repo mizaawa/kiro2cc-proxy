@@ -51,6 +51,7 @@ pub struct AppState {
     pub profile_arn: Option<String>,
     /// API Key 管理器（可选，启用多用户 API Key）
     pub api_key_manager: Option<Arc<ApiKeyManager>>,
+    pub system_prompts: Option<Arc<crate::model::system_prompts::PromptStore>>,
     /// 用量追踪器（可选，启用用量追踪）
     pub usage_tracker: Option<Arc<UsageTracker>>,
     /// RPM 追踪器（可选，启用 RPM 实时监控）
@@ -75,6 +76,7 @@ impl AppState {
             kiro_provider: None,
             profile_arn: None,
             api_key_manager: None,
+            system_prompts: None,
             usage_tracker: None,
             rpm_tracker: None,
             fingerprint_tracker: None,
@@ -174,22 +176,7 @@ pub async fn auth_middleware(
                 limit_unit,
                 bound_credential_ids,
                 cache_profile_id,
-                needs_activation,
             } => {
-                // 懒激活：仅在首次使用时激活 key（避免 99.999% 已激活请求进入写锁/磁盘路径）
-                if needs_activation {
-                    let mgr = manager.clone();
-                    let result = tokio::task::spawn_blocking(move || mgr.activate_key(id))
-                        .await
-                        .map_err(anyhow::Error::from)
-                        .and_then(|result| result);
-                    if let Err(e) = result {
-                        tracing::warn!(api_key_id = id, error = %e, "激活 API Key 失败");
-                        let error = ErrorResponse::new("forbidden", "API key activation failed.");
-                        return (StatusCode::FORBIDDEN, Json(error)).into_response();
-                    }
-                }
-
                 // 额度检查：limit_unit = "credits" 按真实 credits 累计计量，否则按美元估算计量
                 if let (Some(limit), Some(tracker)) = (spending_limit, &state.usage_tracker) {
                     let is_credits = limit_unit.eq_ignore_ascii_case("credits");
@@ -224,11 +211,24 @@ pub async fn auth_middleware(
                 }
 
                 tracing::debug!(api_key_id = id, api_key_name = %name, "子 API Key 认证通过");
+                let preset = state.system_prompts.as_ref().and_then(|store| {
+                    let ua = request
+                        .headers()
+                        .get(axum::http::header::USER_AGENT)?
+                        .to_str()
+                        .ok()?;
+                    store.for_client(id, ua)
+                });
                 request.extensions_mut().insert(ApiKeyContext {
                     id,
                     bound_credential_ids,
                     cache_profile_id,
                 });
+                if let Some(text) = preset {
+                    return crate::model::system_prompts::ACTIVE
+                        .scope(text, next.run(request))
+                        .await;
+                }
                 return next.run(request).await;
             }
             ApiKeyAuthResult::Expired => {
@@ -281,11 +281,11 @@ mod tests {
     use axum::handler::Handler;
 
     #[tokio::test]
-    async fn legacy_pending_keys_and_failed_activation_are_refused() {
+    async fn invalid_durations_are_refused_and_legacy_pending_keys_are_migrated() {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("keys.json");
-        let keys: Vec<_> = [0.0, -1.0, 1e12, 1.0]
+        let mut keys: Vec<_> = [0.0, -1.0, 1e12, 1.0]
             .into_iter()
             .enumerate()
             .map(|(i, days)| {
@@ -301,8 +301,12 @@ mod tests {
                 )
             })
             .collect();
+        // 模拟旧版本遗留的「待激活」Key：有 duration_days，但从未激活
+        keys[3].activated_at = None;
+        keys[3].expires_at = None;
         std::fs::write(&path, serde_json::to_vec(&keys).unwrap()).unwrap();
-        for restart in 0..2 {
+        let mut migrated_at = None;
+        for _ in 0..2 {
             let manager = Arc::new(ApiKeyManager::load(path.clone()).unwrap());
             let route = axum::routing::get(|| async { StatusCode::OK })
                 .layer::<_, std::convert::Infallible>(axum::middleware::from_fn_with_state(
@@ -315,8 +319,8 @@ mod tests {
                     .body(Body::empty())
                     .unwrap()
             };
+            // 非法有效期的 Key 始终拒绝
             for i in 0..3 {
-                assert!(manager.activate_key(i as u32).is_err());
                 for _ in 0..2 {
                     assert_eq!(
                         route.clone().call(request(i), ()).await.status(),
@@ -324,28 +328,18 @@ mod tests {
                     );
                 }
             }
-            if restart == 0 {
-                std::fs::remove_file(&path).unwrap();
-                std::fs::create_dir(&path).unwrap();
-                for _ in 0..2 {
-                    assert_eq!(
-                        route.clone().call(request(3), ()).await.status(),
-                        StatusCode::FORBIDDEN
-                    );
-                }
-                assert!(manager.get_by_id(3).unwrap().activated_at.is_none());
-                std::fs::remove_dir(&path).unwrap();
-            }
+            // 合法的遗留待激活 Key 在 load 时迁移，请求不再触发写盘
+            let activated_at = manager.get_by_id(3).unwrap().activated_at.unwrap();
             assert_eq!(
                 route.clone().call(request(3), ()).await.status(),
                 StatusCode::OK
             );
-            let activated_at = manager.get_by_id(3).unwrap().activated_at.unwrap();
-            assert_eq!(route.call(request(3), ()).await.status(), StatusCode::OK);
             assert_eq!(
                 manager.get_by_id(3).unwrap().activated_at,
                 Some(activated_at)
             );
+            // 迁移结果已落盘，重启后不再重算
+            assert_eq!(*migrated_at.get_or_insert(activated_at), activated_at);
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -4,6 +4,7 @@ import { useQuery } from '@tanstack/react-query'
 import { Brain, RefreshCw, BarChart3, DollarSign, Coins, Layers, Download, Loader2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { downloadUsageRecordsCsv, getUsageRecords } from '@/api/user'
+import { getModelTone } from '@/lib/utils'
 import { Card, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { useIpGeo } from '@/hooks/use-ip-geo'
@@ -13,21 +14,6 @@ import { CELL, PANEL, PANEL_FOOT, PANEL_TITLE, Pager, ROW_HOVER, TH_BASE } from 
 
 interface UsageLogPageProps {
   onBack: () => void
-}
-
-/** 模型色调：按名称映射到令牌色（brand/ok/warn/danger/ink-2 兜底），替代原硬编码 orange/blue/green */
-const MODEL_TONE: Record<string, { text: string; pip: string }> = {
-  opus: { text: 'text-brand', pip: 'bg-brand' },
-  sonnet: { text: 'text-ok', pip: 'bg-ok' },
-  haiku: { text: 'text-warn', pip: 'bg-warn' },
-}
-
-function getModelTone(model: string): { text: string; pip: string } {
-  const lower = model.toLowerCase()
-  for (const [key, cls] of Object.entries(MODEL_TONE)) {
-    if (lower.includes(key)) return cls
-  }
-  return { text: 'text-ink-2', pip: 'bg-ink-3' }
 }
 
 function formatCost(n: number) {
@@ -53,11 +39,22 @@ function formatTokens(n: number) {
   return n.toLocaleString('zh-CN')
 }
 
-function formatDate(iso: string) {
-  return new Date(iso).toLocaleString('zh-CN', {
-    year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', second: '2-digit',
-  })
+const pad2 = (n: number) => String(n).padStart(2, '0')
+
+function LogTime({ iso }: { iso: string }) {
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return <span className="text-ink-3">—</span>
+
+  return (
+    <time dateTime={iso} className="flex flex-col items-start gap-0.5 whitespace-nowrap tabular-nums leading-tight">
+      <span className="text-[12.5px] font-semibold text-ink">
+        {`${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`}
+      </span>
+      <span className="text-[10.5px] text-ink-3">
+        {`${date.getFullYear()}/${pad2(date.getMonth() + 1)}/${pad2(date.getDate())}`}
+      </span>
+    </time>
+  )
 }
 
 export function UsageLogPage({ onBack }: UsageLogPageProps) {
@@ -232,8 +229,8 @@ export function UsageLogPage({ onBack }: UsageLogPageProps) {
                           const tone = getModelTone(r.model)
                           return (
                             <tr key={r.createdAt} className={ROW_HOVER}>
-                              <td className={`${CELL} whitespace-nowrap font-mono text-[11.5px] text-ink-2`}>
-                                {formatDate(r.createdAt)}
+                              <td className={CELL}>
+                                <LogTime iso={r.createdAt} />
                               </td>
                               <td className={`${CELL} whitespace-nowrap text-[11.5px] text-ink-2`}>
                                 {r.clientIp ? (

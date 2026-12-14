@@ -420,6 +420,7 @@ mod tests {
                 body.clone(),
                 "test-key".into(),
                 "claude-haiku-5-5".into(),
+                None,
             )
             .await
             .unwrap();

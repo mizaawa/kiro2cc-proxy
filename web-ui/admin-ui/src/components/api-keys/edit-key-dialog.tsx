@@ -5,12 +5,10 @@ import {
   AlertTriangle,
   CalendarClock,
   Clock,
-  DatabaseZap,
   Infinity as InfinityIcon,
   Pencil,
   RefreshCw,
   RotateCcw,
-  Shield,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -29,13 +27,14 @@ import {
   KeyAccountSection,
   KeyNameSection,
   KeyQuotaFields,
-  KeySection,
+  KEY_FORM_BODY,
+  KEY_FORM_HEADER,
+  KEY_FORM_ICON,
   LimitModeSwitch,
   OutcomeBanner,
   PRESET_TILE_ACTIVE,
   PRESET_TILE_BASE,
   PRESET_TILE_IDLE,
-  formatUnitWord,
 } from '@/components/api-keys/key-form-shared'
 import {
   QUICK_DURATION_OPTIONS,
@@ -86,7 +85,6 @@ interface EditKeyDialogProps {
   credSearchQuery: string
   setCredSearchQuery: (q: string) => void
   unitLabel: (unit: DurationUnit) => string
-  formatDuration: (days: number) => string
   formatDate: (dateStr: string) => string
   getKeyStatus: (key: ApiKeyItem) => KeyStatus
   handleUpdate: () => void
@@ -128,7 +126,6 @@ export function EditKeyDialog({
   credSearchQuery,
   setCredSearchQuery,
   unitLabel,
-  formatDuration,
   formatDate,
   getKeyStatus,
   handleUpdate,
@@ -143,11 +140,9 @@ export function EditKeyDialog({
   const status = getKeyStatus(editingKey)
   const visual = STATUS_VISUAL[status]
   const serial = `#${String(editingKey.id).padStart(3, '0')}`
-  const currentlyPending = editingKey.durationDays != null && !editingKey.activatedAt
   const remaining = getRemainingBreakdown(editingKey.expiresAt)
   const isActiveWithExpiry =
     editingKey.enabled &&
-    !currentlyPending &&
     editingKey.activatedAt != null &&
     editingKey.expiresAt != null &&
     remaining !== null &&
@@ -217,14 +212,6 @@ export function EditKeyDialog({
             {t('apiKeys.keepCurrentExpiredHint')}
           </OutcomeBanner>
         )
-      case 'unchanged_pending':
-        return (
-          <OutcomeBanner tone="neutral" icon={Clock}>
-            {t('apiKeys.keepCurrentPendingHint', {
-              duration: formatDuration(editingKey.durationDays ?? 1),
-            })}
-          </OutcomeBanner>
-        )
       case 'unchanged_never':
         return (
           <OutcomeBanner tone="neutral" icon={InfinityIcon}>
@@ -239,7 +226,7 @@ export function EditKeyDialog({
         )
       case 'never':
         return (
-          <OutcomeBanner tone="brand" icon={InfinityIcon}>
+          <OutcomeBanner tone="hint" icon={InfinityIcon}>
             {t('apiKeys.neverExpiresPreviewHint')}
           </OutcomeBanner>
         )
@@ -251,7 +238,7 @@ export function EditKeyDialog({
         )
       case 'extend_existing':
         return (
-          <OutcomeBanner tone="brand" icon={CalendarClock}>
+          <OutcomeBanner tone="hint" icon={CalendarClock}>
             {t('apiKeys.renewPreviewHint', {
               date: formatDate(new Date(preview.targetDateMs).toISOString()),
             })}
@@ -259,18 +246,9 @@ export function EditKeyDialog({
         )
       case 'activate_now':
         return (
-          <OutcomeBanner tone="brand" icon={CalendarClock}>
+          <OutcomeBanner tone="hint" icon={CalendarClock}>
             {t('apiKeys.activateNowPreviewHint', {
               date: formatDate(new Date(preview.targetDateMs).toISOString()),
-            })}
-          </OutcomeBanner>
-        )
-      case 'pending_lazy':
-        return (
-          <OutcomeBanner tone="brand" icon={Clock}>
-            {t('apiKeys.pendingResetPreviewHint', {
-              value: preview.value,
-              unit: formatUnitWord(preview.value, preview.unit, t),
             })}
           </OutcomeBanner>
         )
@@ -288,11 +266,11 @@ export function EditKeyDialog({
           }
         }}
       >
-        <DialogHeader className="shrink-0 border-b-[0.5px] border-hairline px-5 pt-4 pb-3 text-left sm:px-6 sm:pt-4 sm:pb-3.5">
-          <div className="flex flex-wrap items-center gap-2 pr-6">
-            <span className="grid size-[34px] shrink-0 place-items-center rounded-[9px] bg-brand-soft text-brand">
-              <Pencil className="size-4" aria-hidden="true" />
-            </span>
+        <DialogHeader className={KEY_FORM_HEADER}>
+          <span className={KEY_FORM_ICON}>
+            <Pencil className="size-5" aria-hidden="true" />
+          </span>
+          <div className="flex flex-wrap items-center gap-2">
             <DialogTitle className="text-[17px] font-semibold tracking-tight text-ink">
               {t('apiKeys.editDialogTitle')}
             </DialogTitle>
@@ -304,7 +282,7 @@ export function EditKeyDialog({
               {t(visual.labelKey)}
             </span>
           </div>
-          <DialogDescription className="truncate font-mono text-[11.5px]">
+          <DialogDescription className="font-mono text-[11.5px] sm:truncate">
             {t('apiKeys.editDialogMeta', {
               maskedKey: formatMaskedApiKey(editingKey.key),
               date: formatDate(editingKey.createdAt),
@@ -313,7 +291,7 @@ export function EditKeyDialog({
         </DialogHeader>
 
         <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col">
-          <div className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain px-5 py-3.5 sm:px-6">
+          <div className={KEY_FORM_BODY}>
             <KeyNameSection
               inputId="edit-key-name"
               value={editName}
@@ -323,7 +301,7 @@ export function EditKeyDialog({
               disabled={isUpdating}
             />
 
-            <KeySection icon={Shield} title={t('apiKeys.sectionAccessLimits')}>
+            <section aria-label={t('apiKeys.sectionAccessLimits')} className="space-y-3.5">
               <LimitModeSwitch value={editMode} onChange={setEditMode} disabled={isUpdating} />
 
               {editMode === 'date' ? (
@@ -332,11 +310,7 @@ export function EditKeyDialog({
                   {editingKey.spendingLimit == null && (
                     <div className="flex items-center justify-between gap-2 rounded-[8px] border-[0.5px] border-hairline bg-surface px-3 py-2 text-[11.5px]">
                       <div className="min-w-0 truncate text-ink-2">
-                        {currentlyPending ? (
-                          t('apiKeys.pendingWithDuration', {
-                            duration: formatDuration(editingKey.durationDays ?? 1),
-                          })
-                        ) : editingKey.expiresAt ? (
+                        {editingKey.expiresAt ? (
                           <span className="font-mono tabular-nums">
                             {t('apiKeys.currentExpiryLabel', {
                               date: formatDate(editingKey.expiresAt),
@@ -346,7 +320,7 @@ export function EditKeyDialog({
                           t('apiKeys.neverExpires')
                         )}
                       </div>
-                      {!currentlyPending && renderRemainingBadge()}
+                      {renderRemainingBadge()}
                     </div>
                   )}
 
@@ -375,7 +349,7 @@ export function EditKeyDialog({
                     <div
                       role="radiogroup"
                       aria-label={t('apiKeys.renewDurationLabel')}
-                      className="grid grid-cols-2 gap-1.5 sm:grid-cols-4"
+                      className="grid grid-cols-2 gap-2 sm:grid-cols-4"
                     >
                       {QUICK_DURATION_OPTIONS.map((opt) => {
                         const active = editDuration === opt.value && editDurationUnit === opt.unit
@@ -418,7 +392,7 @@ export function EditKeyDialog({
                     </div>
 
                     {editDuration !== null && (
-                      <div className="mt-2.5 flex items-center justify-between gap-3">
+                      <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
                         <span className="shrink-0 text-[11.5px] font-medium text-ink-2">
                           {t('apiKeys.customDurationLabel')}
                         </span>
@@ -467,16 +441,16 @@ export function EditKeyDialog({
                   disabled={isUpdating}
                 />
               )}
-            </KeySection>
+            </section>
 
             {/* 缓存策略：默认透传；选中缓存配置后该 Key 出站缓存用量按配置改写 */}
-            <KeySection icon={DatabaseZap} title={t('apiKeys.sectionCacheReport')}>
+            <section aria-label={t('apiKeys.sectionCacheReport')}>
               <CacheStrategyPicker
                 profiles={cacheProfiles}
                 value={editCacheProfileId}
                 onChange={setEditCacheProfileId}
               />
-            </KeySection>
+            </section>
 
             <KeyAccountSection
               credentials={credentials}
@@ -496,12 +470,13 @@ export function EditKeyDialog({
             <Button
               type="button"
               variant="outline"
+              className="min-w-[72px]"
               onClick={() => setEditingKey(null)}
               disabled={isUpdating}
             >
               {t('common.cancel')}
             </Button>
-            <Button type="submit" disabled={!canSubmit}>
+            <Button type="submit" className="min-w-[88px]" disabled={!canSubmit}>
               {isUpdating && <RefreshCw className="animate-spin" aria-hidden="true" />}
               {isUpdating ? t('apiKeys.savingButton') : t('common.save')}
             </Button>

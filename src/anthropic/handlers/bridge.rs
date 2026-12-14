@@ -21,6 +21,8 @@ use super::super::websearch;
 
 #[derive(Debug, Clone)]
 pub(crate) struct BridgeContext {
+    /// SSE 续轮在独立任务中执行，沿用首轮快照，不能重新读取绑定。
+    pub preset: Option<std::sync::Arc<str>>,
     /// 首次转换的 ConversationState clone（多轮桥接的演进基底，D3）
     pub conversation_state: ConversationState,
     /// 续请求需要同参序列化
@@ -37,6 +39,19 @@ pub(crate) struct BridgeContext {
     pub thinking_adaptive_requested: bool,
 }
 
+impl BridgeContext {
+    pub(super) async fn with_preset<F: Future>(&self, round: F) -> F::Output {
+        match &self.preset {
+            Some(text) => {
+                crate::model::system_prompts::ACTIVE
+                    .scope(text.clone(), round)
+                    .await
+            }
+            None => round.await,
+        }
+    }
+}
+
 /// 构造桥接上下文（D5/D7）
 ///
 /// `split_web_search_tool` 命中（请求携带 web_search server tool）时返回
@@ -51,6 +66,7 @@ pub(crate) fn build_bridge_context(
     // 外层 None = 请求未携带 web_search server tool → 不构造桥接上下文
     let max_uses = conversion_result.web_search_max_uses?;
     Some(BridgeContext {
+        preset: crate::model::system_prompts::active(),
         conversation_state: conversion_result.conversation_state.clone(),
         profile_arn,
         additional_model_request_fields: conversion_result.additional_model_request_fields.clone(),
@@ -290,7 +306,7 @@ pub(crate) fn build_web_search_result_events(
 ) -> Vec<SseEvent> {
     let mut events = ctx.finish_text_before_tool();
 
-    let search_content = search_results_to_json_array(search_results);
+    let search_content = websearch::search_results_to_json_array(search_results);
 
     let result_idx = ctx.state_manager.next_block_index();
     events.extend(ctx.state_manager.handle_content_block_start(
@@ -576,7 +592,7 @@ pub(crate) async fn bridge_execute_round_owned(
 ) -> (BridgeState, BridgeRoundOutcome) {
     // 下游暂停读取 SSE 时，后台任务仍须按同一 deadline 取消上游请求。
     let round = bridge_execute_round(&provider, &bridge_ctx, &mut bridge, pending);
-    let outcome = super::stream::before_deadline(deadline, round)
+    let outcome = super::stream::before_deadline(deadline, bridge_ctx.with_preset(round))
         .await
         .unwrap_or(BridgeRoundOutcome::Failed(None));
     (bridge, outcome)
@@ -646,31 +662,6 @@ pub(crate) fn body_dummy_bytes() -> reqwest::Body {
     reqwest::Body::from(Bytes::new())
 }
 
-/// 将 MCP 搜索结果转换为 `web_search_tool_result` 块的 content 数组
-///
-/// 流式 `build_web_search_result_events` 与非流式 `build_web_search_result_block`
-/// 共用的条目构建逻辑：`search_results` 为 None 时返回空数组。
-fn search_results_to_json_array(
-    search_results: &Option<websearch::WebSearchResults>,
-) -> Vec<serde_json::Value> {
-    match search_results {
-        Some(results) => results
-            .results
-            .iter()
-            .map(|r| {
-                json!({
-                    "type": "web_search_result",
-                    "title": r.title,
-                    "url": r.url,
-                    "encrypted_content": r.snippet.clone().unwrap_or_default(),
-                    "page_age": null
-                })
-            })
-            .collect(),
-        None => vec![],
-    }
-}
-
 /// 构造非流式 `web_search_tool_result` 可见性块（D5 非流式段，直接组 JSON）
 ///
 /// 条目格式与流式 `build_web_search_result_events` 一致：
@@ -680,7 +671,7 @@ pub(crate) fn build_web_search_result_block(
     tool_use_id: &str,
     search_results: &Option<websearch::WebSearchResults>,
 ) -> serde_json::Value {
-    let content = search_results_to_json_array(search_results);
+    let content = websearch::search_results_to_json_array(search_results);
 
     json!({
         "type": "web_search_tool_result",

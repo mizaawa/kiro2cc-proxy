@@ -489,7 +489,7 @@ fn run_all_benchmarks() {
         });
     }
 
-    // ---------- Bench 6: ApiKeyManager 稳态认证与首次激活 (500 keys) ----------
+    // ---------- Bench 6: ApiKeyManager 稳态认证 (500 keys) ----------
     {
         let dir = std::env::temp_dir().join(format!("k2cc_bench_keys_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -507,15 +507,9 @@ fn run_all_benchmarks() {
         let t0 = Instant::now();
         let mut ok_count = 0usize;
         for _ in 0..iterations {
-            if let crate::model::api_key::ApiKeyAuthResult::Valid {
-                id,
-                needs_activation,
-                ..
-            } = mgr.authenticate(&last_key)
+            if let crate::model::api_key::ApiKeyAuthResult::Valid { .. } =
+                mgr.authenticate(&last_key)
             {
-                if needs_activation {
-                    let _ = mgr.activate_key(id);
-                }
                 ok_count += 1;
             }
         }
@@ -525,48 +519,6 @@ fn run_all_benchmarks() {
             "[Bench 6a]  ApiKeyManager steady-state auth (500 keys) x{iterations}: {:.2} ms ({:.2} us/req) [ok={ok_count}, id={last_id}]",
             elapsed.as_secs_f64() * 1000.0,
             elapsed.as_secs_f64() * 1_000_000.0 / iterations as f64,
-        );
-        let pending: Vec<_> = (0..16)
-            .map(|i| {
-                mgr.create(
-                    format!("pending-{i}"),
-                    None,
-                    None,
-                    None,
-                    Some(7.0),
-                    None,
-                    None,
-                )
-                .unwrap()
-            })
-            .collect();
-        let start = Instant::now();
-        let mut activated = 0;
-        for key in &pending {
-            if let crate::model::api_key::ApiKeyAuthResult::Valid {
-                id,
-                needs_activation: true,
-                ..
-            } = mgr.authenticate(&key.key)
-            {
-                mgr.activate_key(id).unwrap();
-                activated += 1;
-            }
-        }
-        let elapsed = start.elapsed();
-        assert_eq!(activated, pending.len());
-        for key in pending {
-            assert!(matches!(
-                mgr.authenticate(&key.key),
-                crate::model::api_key::ApiKeyAuthResult::Valid {
-                    needs_activation: false,
-                    ..
-                }
-            ));
-        }
-        println!(
-            "[Bench 6b] ApiKeyManager first activation x{activated}: {:.2} ms",
-            elapsed.as_secs_f64() * 1000.0
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1099,6 +1099,7 @@ Authorization: Bearer your-api-key
 - 调整账号优先级
 - 查看各账号余额
 - 重置账号失败状态
+- 「设置 → 系统提示词 → 管理提示词」：保存多套预设，为每把 API Key 选择一套，或选「默认」保留客户端原文。Claude Code 和 Codex 的终端及可识别的官方编辑器共用选择，其他客户端不变。自定义预设完全替换客户端系统指令，下一次请求生效。**请勿填写密钥等秘密，远程计数服务和完整请求转储可能包含预设正文。** 详见[使用指南](docs/使用指南.md#系统提示词预设)。
 - 「使用文档」页面：客户端配置生成（Claude Code / Codex CLI / OpenAI SDK / CC Switch 一键导入）、接口参考与排障指南（选中 API Key 后自动填充示例）
 
 **Admin API**（需要 `x-api-key` 或 `Authorization: Bearer` 认证）：
@@ -1106,6 +1107,7 @@ Authorization: Bearer your-api-key
 | 端点 | 方法 | 说明 |
 |------|------|------|
 | `/api/admin/credentials` | GET | 获取所有账号 |
+| `/api/admin/system-prompt-presets` | GET / POST | 查询预设及绑定 / 新建、编辑、删除或按 Key 绑定（解绑传 `presetId: null`） |
 | `/api/admin/credentials` | POST | 添加账号 |
 | `/api/admin/credentials/:id` | DELETE | 删除账号 |
 | `/api/admin/credentials/:id/balance` | GET | 查询余额 |
@@ -1260,11 +1262,13 @@ MIT
 感谢所有为本项目做出贡献的开发者（排名不分先后）：
 
 - [jayus71](https://github.com/jayus71) — [#53](https://github.com/TsinHzl/kiro2cc-proxy/pull/53)
-- [fhy12130-afk](https://github.com/fhy12130-afk) — [#72](https://github.com/TsinHzl/kiro2cc-proxy/pull/72), [#50](https://github.com/TsinHzl/kiro2cc-proxy/pull/50)
+- [fhy12130-afk](https://github.com/fhy12130-afk) — [#82](https://github.com/TsinHzl/kiro2cc-proxy/pull/82), [#72](https://github.com/TsinHzl/kiro2cc-proxy/pull/72), [#50](https://github.com/TsinHzl/kiro2cc-proxy/pull/50)
 - [kosuke-zhang](https://github.com/kosuke-zhang) — [#28](https://github.com/TsinHzl/kiro2cc-proxy/pull/28)
 - [lqzhgood](https://github.com/lqzhgood) — [#37](https://github.com/TsinHzl/kiro2cc-proxy/pull/37), [#35](https://github.com/TsinHzl/kiro2cc-proxy/pull/35), [#33](https://github.com/TsinHzl/kiro2cc-proxy/pull/33)
 - [xhsngdsan](https://github.com/xhsngdsan)
 - [zbjincheng](https://github.com/zbjincheng) — [#75](https://github.com/TsinHzl/kiro2cc-proxy/pull/75), [#41](https://github.com/TsinHzl/kiro2cc-proxy/pull/41)
+- [legendtang](https://github.com/legendtang) — [#83](https://github.com/TsinHzl/kiro2cc-proxy/pull/83)
+- [Lijuan869](https://github.com/Lijuan869) — [#80](https://github.com/TsinHzl/kiro2cc-proxy/pull/80)
 
 **致谢**——以下 Issue 直接推动了关键修复：
 
@@ -1278,5 +1282,7 @@ MIT
 - [RecordingTheSmile](https://github.com/RecordingTheSmile) — [#44](https://github.com/TsinHzl/kiro2cc-proxy/issues/44)
 - [zbjincheng](https://github.com/zbjincheng) — [#70](https://github.com/TsinHzl/kiro2cc-proxy/issues/70), [#59](https://github.com/TsinHzl/kiro2cc-proxy/issues/59)
 - [tokenflows-org](https://github.com/tokenflows-org) — [#74](https://github.com/TsinHzl/kiro2cc-proxy/issues/74)
+- [lqzhgood](https://github.com/lqzhgood) — [#71](https://github.com/TsinHzl/kiro2cc-proxy/issues/71)
+- [Carmenzr](https://github.com/Carmenzr) — [#78](https://github.com/TsinHzl/kiro2cc-proxy/issues/78)
 
 > 感谢每一位提交 Issue、反馈建议和参与讨论的用户，是你们让这个项目不断完善。

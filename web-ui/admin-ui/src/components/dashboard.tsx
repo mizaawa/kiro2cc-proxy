@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Harllan He. Licensed under MIT.
-import { useState, useEffect, useMemo, useRef } from 'react'
+import { useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import {Server, Key, Settings, BarChart2, ScrollText, Boxes, Palette, Menu, MessageSquare, DatabaseZap} from 'lucide-react'
 import { useQueryClient } from '@tanstack/react-query'
 import { toast } from '@/lib/toast'
@@ -19,20 +19,25 @@ import { DocsPage } from '@/components/docs-page'
 import { useCredentials, useApiKeys, useDeleteCredential, useResetFailure, useRpm, useDailyUsage, useServerInfo, useUiPreferences, useUpdateUiPreferences, useRefreshModelCounts } from '@/hooks/use-credentials'
 import { useTheme } from '@/hooks/use-theme'
 import { useReturnRefresh } from '@/hooks/use-return-refresh'
+import { useNowTick } from '@/hooks/use-now-tick'
 import type { CustomRange } from '@/components/daily-shared'
 import { DailyStatsPage, type RangeKey } from '@/components/daily-stats-page'
 import { DailySummaryPage, type SummaryRangeKey } from '@/components/daily-summary-page'
 import { ModelListPage } from '@/components/model-list-page'
 import { PlaygroundPage } from '@/components/playground/playground-page'
 import { ChangelogPage } from '@/components/changelog-page'
+import { SystemPromptsPage } from '@/components/system-prompts-page'
 import { ThemeSettingsPage } from '@/components/theme-settings-page'
 import { CacheSimulationPage } from '@/components/cache-simulation-page'
 import { DailyDetailPage } from '@/components/daily-detail-page'
-import { exportCredentials, getCredentialBalance } from '@/api/credentials'
+import { exportCredentials } from '@/api/credentials'
 import { extractErrorMessage } from '@/lib/utils'
 import {
   accountLabel,
+  accountStateGroup,
+  crossedAccountExpiry,
   deriveAccountState,
+  type AccountStateFor,
   sortCredentials,
   type AccountSortKey,
   type SortDirection,
@@ -54,7 +59,7 @@ interface DashboardProps {
 export function Dashboard({ onLogout }: DashboardProps) {
   const { t } = useTranslation()
   const { theme, toggleTheme } = useTheme()
-  const [activeTab, setActiveTab] = useState<'credentials' | 'apikeys' | 'settings' | 'logs' | 'models' | 'chat' | 'changelog' | 'theme' | 'cacheSim' | 'docs'>('credentials')
+  const [activeTab, setActiveTab] = useState<'credentials' | 'apikeys' | 'settings' | 'logs' | 'models' | 'chat' | 'changelog' | 'theme' | 'cacheSim' | 'docs' | 'prompts'>('credentials')
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(readStoredSidebarCollapsed)
   const [isDesktop, setIsDesktop] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.matchMedia('(min-width: 768px)').matches : true,
@@ -115,7 +120,6 @@ export function Dashboard({ onLogout }: DashboardProps) {
   // 每日统计汇总页的区间选择：提升持有，下钻日明细返回后保持
   const [dailySummaryRange, setDailySummaryRange] = useState<SummaryRangeKey>('7')
   const [dailySummaryCustomRange, setDailySummaryCustomRange] = useState<CustomRange | null>(null)
-  const cancelVerifyRef = useRef(false)
   // 单账号重查余额的防重入标记（见 handleRefetchBalance）
   const refetchingBalanceIds = useRef<Set<number>>(new Set())
   const [currentPage, setCurrentPage] = useState(1)
@@ -145,7 +149,8 @@ export function Dashboard({ onLogout }: DashboardProps) {
   const { mutate: saveUiPreferences } = useUpdateUiPreferences()
   // 余额拉取逻辑群（缓存清理 / 首次拉取 / 返回刷新 / 切 tab 刷新 / 新增账号拉取 / 积分重算）
   const {
-    balanceMap, setBalanceMap,
+    balanceMap, failedBalanceIds, fetchBalance, finishBalanceBatch,
+    verifyRun, syncCredentialsIfIdle,
     loadingBalanceIds, setLoadingBalanceIds,
     liveCreditsTotal, setLiveCreditsTotal,
     liveCreditsQueried, setLiveCreditsQueried,
@@ -194,11 +199,20 @@ export function Dashboard({ onLogout }: DashboardProps) {
 
   // ===== 指标条派生数据（仅用现有接口，缺数据一律降级为 null）=====
   const allCredentials = data?.credentials ?? []
-  // 「异常」= error + warning；禁用与待查询不计入
-  const abnormalCount = allCredentials.filter(c => {
-    const state = deriveAccountState(c, balanceMap.has(c.id))
-    return state === 'error' || state === 'warning'
-  }).length
+  const nowMs = useNowTick()
+  const previousTick = useRef(nowMs)
+  useEffect(() => {
+    const before = previousTick.current
+    previousTick.current = nowMs
+    if (data && crossedAccountExpiry(data.credentials, before, nowMs)) {
+      syncCredentialsIfIdle()
+    }
+  }, [data, nowMs, syncCredentialsIfIdle])
+  const stateFor = useCallback<AccountStateFor>(
+    c => deriveAccountState(c, balanceMap.has(c.id), failedBalanceIds.has(c.id), nowMs),
+    [balanceMap, failedBalanceIds, nowMs],
+  )
+  const abnormalCount = allCredentials.filter(c => accountStateGroup(stateFor(c)) === 'abnormal').length
   // 启用账号的剩余百分比：需已查到余额且 usageLimit > 0，否则跳过
   const enabledRemaining = allCredentials.flatMap(c => {
     if (c.disabled) return []
@@ -270,7 +284,7 @@ export function Dashboard({ onLogout }: DashboardProps) {
         String(c.id).includes(q),
     )
   }, [allCredentials, searchQuery])
-  // 分段计数基于搜索后的集合；设计稿把 error + warning 合并为「异常」一段
+  // 分段计数与筛选、指标条共用状态分组。
   const stateCounts = useMemo(() => {
     const counts: Record<AccountStatusFilter, number> = {
       all: filtered.length,
@@ -282,19 +296,14 @@ export function Dashboard({ onLogout }: DashboardProps) {
       pending: 0,
     }
     filtered.forEach(c => {
-      const state = deriveAccountState(c, balanceMap.has(c.id))
-      if (state === 'error' || state === 'warning') counts.abnormal += 1
-      else counts[state] += 1
+      counts[accountStateGroup(stateFor(c))] += 1
     })
     return counts
-  }, [filtered, balanceMap])
+  }, [filtered, stateFor])
   const visible = useMemo(() => {
     if (statusFilter === 'all') return filtered
-    return filtered.filter(c => {
-      const state = deriveAccountState(c, balanceMap.has(c.id))
-      return statusFilter === 'abnormal' ? state === 'error' || state === 'warning' : state === statusFilter
-    })
-  }, [filtered, statusFilter, balanceMap])
+    return filtered.filter(c => accountStateGroup(stateFor(c)) === statusFilter)
+  }, [filtered, statusFilter, stateFor])
   // 排序键快照（T15 CR Medium ②）：按「剩余额度」排序时批量查询余额，每个结果到达都会改变
   // 排序键，实时重排会让行位置持续跳动。改为只在查询静止时刷新快照 —— 查询期间维持既有顺序，
   // 全部返回后一次性重排
@@ -374,8 +383,8 @@ export function Dashboard({ onLogout }: DashboardProps) {
     refetchingBalanceIds.current.add(id)
     setLoadingBalanceIds(prev => new Set(prev).add(id))
     try {
-      const balance = await getCredentialBalance(id)
-      setBalanceMap(prev => new Map(prev).set(id, balance))
+      await fetchBalance(id)
+      if (data?.credentials.some(c => c.id === id && c.disabled)) handleViewBalance(id)
     } catch (error) {
       toast.error(t('credentials.toastOpFailed', { message: extractErrorMessage(error) }))
     } finally {
@@ -588,22 +597,17 @@ export function Dashboard({ onLogout }: DashboardProps) {
   // 刷新（逐个查询余额，避免瞬时并发）；兼具原独立刷新按钮的职责：
   // 重拉账号运行时快照（失败计数/健康状态/自动禁用等）
   const handleQueryCurrentPageInfo = async () => {
-    refetch()
     // 与切 tab 刷新口径对齐：同步失效每日统计（今日消耗积分/请求数/缓存命中率等）
     queryClient.invalidateQueries({ queryKey: ['dailyUsage'] })
     const allCredentials = data?.credentials || []
-
-    if (allCredentials.length === 0) {
-      toast.error(t('dashboard.toastNoQueryable'))
-      return
-    }
 
     const ids = allCredentials
       .filter(credential => !credential.disabled)
       .map(credential => credential.id)
 
     if (ids.length === 0) {
-      toast.error(t('dashboard.toastNoQueryableEnabled'))
+      void refetch()
+      toast.error(t(allCredentials.length ? 'dashboard.toastNoQueryableEnabled' : 'dashboard.toastNoQueryable'))
       return
     }
 
@@ -627,15 +631,9 @@ export function Dashboard({ onLogout }: DashboardProps) {
       })
 
       try {
-        const balance = await getCredentialBalance(id)
+        const balance = await fetchBalance(id)
         successCount++
         runningTotal += balance.remaining
-
-        setBalanceMap(prev => {
-          const next = new Map(prev)
-          next.set(id, balance)
-          return next
-        })
 
         setLiveCreditsTotal(runningTotal)
         setLiveCreditsQueried(i + 1)
@@ -654,7 +652,7 @@ export function Dashboard({ onLogout }: DashboardProps) {
     }
 
     setQueryingInfo(false)
-    isFetchingBalances.current = false
+    finishBalanceBatch()
     prevEnabledIdsRef.current = new Set(ids)
 
     if (failCount === 0) {
@@ -665,7 +663,17 @@ export function Dashboard({ onLogout }: DashboardProps) {
   }
 
   // 批量验活
+  const finishVerify = () => {
+    verifyRun.current = null
+    setVerifying(false)
+    syncCredentialsIfIdle()
+  }
+
   const handleBatchVerify = async () => {
+    if (verifyRun.current) {
+      setVerifyDialogOpen(true)
+      return
+    }
     if (selectedIds.size === 0) {
       toast.error(t('dashboard.toastSelectToVerify'))
       return
@@ -673,11 +681,10 @@ export function Dashboard({ onLogout }: DashboardProps) {
 
     // 初始化状态
     setVerifying(true)
-    cancelVerifyRef.current = false
+    const run = Symbol()
+    verifyRun.current = run
     const ids = Array.from(selectedIds)
     setVerifyProgress({ current: 0, total: ids.length })
-
-    let successCount = 0
 
     // 初始化结果，所有凭据状态为 pending
     const initialResults = new Map<number, VerifyResult>()
@@ -687,13 +694,20 @@ export function Dashboard({ onLogout }: DashboardProps) {
     setVerifyResults(initialResults)
     setVerifyDialogOpen(true)
 
-    // 开始验活
-    for (let i = 0; i < ids.length; i++) {
-      // 检查是否取消
-      if (cancelVerifyRef.current) {
-        toast.info(t('dashboard.toastVerifyCancelled'))
-        break
+    try {
+      const success = await verifySelected(ids, run)
+      if (verifyRun.current === run) {
+        toast.success(t('dashboard.toastVerifyDone', { success, total: ids.length }))
       }
+    } finally {
+      if (verifyRun.current === run) finishVerify()
+    }
+  }
+
+  const verifySelected = async (ids: number[], run: symbol) => {
+    let successCount = 0
+    for (let i = 0; i < ids.length; i++) {
+      if (verifyRun.current !== run) break
 
       const id = ids[i]
 
@@ -705,7 +719,8 @@ export function Dashboard({ onLogout }: DashboardProps) {
       })
 
       try {
-        const balance = await getCredentialBalance(id)
+        const balance = await fetchBalance(id)
+        if (verifyRun.current !== run) break
         successCount++
 
         // 更新为成功状态
@@ -719,6 +734,7 @@ export function Dashboard({ onLogout }: DashboardProps) {
           return newResults
         })
       } catch (error) {
+        if (verifyRun.current !== run) break
         // 更新为失败状态
         setVerifyResults(prev => {
           const newResults = new Map(prev)
@@ -735,22 +751,17 @@ export function Dashboard({ onLogout }: DashboardProps) {
       setVerifyProgress({ current: i + 1, total: ids.length })
 
       // 添加延迟防止封号（最后一个不需要延迟）
-      if (i < ids.length - 1 && !cancelVerifyRef.current) {
+      if (i < ids.length - 1) {
         await new Promise(resolve => setTimeout(resolve, 2000))
       }
     }
-
-    setVerifying(false)
-
-    if (!cancelVerifyRef.current) {
-      toast.success(t('dashboard.toastVerifyDone', { success: successCount, total: ids.length }))
-    }
+    return successCount
   }
 
   // 取消验活
   const handleCancelVerify = () => {
-    cancelVerifyRef.current = true
-    setVerifying(false)
+    finishVerify()
+    toast.info(t('dashboard.toastVerifyCancelled'))
   }
 
   // 切换负载均衡模式
@@ -799,7 +810,7 @@ export function Dashboard({ onLogout }: DashboardProps) {
         { key: 'logs', label: t('dashboard.navLogs'), icon: ScrollText, count: undefined, active: activeTab === 'logs', onClick: () => { setActiveTab('logs'); setDetailKeyId(null); setDetailCredentialId(null); setDailyView(null) } },
         { key: 'theme', label: t('dashboard.navTheme'), icon: Palette, count: undefined, active: activeTab === 'theme', onClick: () => { setActiveTab('theme'); setDetailKeyId(null); setDetailCredentialId(null); setDailyView(null) } },
         { key: 'cacheSim', label: t('dashboard.navCacheSim'), icon: DatabaseZap, count: undefined, active: activeTab === 'cacheSim', onClick: () => { setActiveTab('cacheSim'); setDetailKeyId(null); setDetailCredentialId(null); setDailyView(null) } },
-        { key: 'settings', label: t('dashboard.navSettings'), icon: Settings, count: undefined, active: activeTab === 'settings', onClick: () => { setActiveTab('settings'); setDetailKeyId(null); setDetailCredentialId(null); setDailyView(null) } },
+        { key: 'settings', label: t('dashboard.navSettings'), icon: Settings, count: undefined, active: activeTab === 'settings' || activeTab === 'prompts', onClick: () => { setActiveTab('settings'); setDetailKeyId(null); setDetailCredentialId(null); setDailyView(null) } },
       ],
     },
   ]
@@ -860,8 +871,11 @@ export function Dashboard({ onLogout }: DashboardProps) {
           <ThemeSettingsPage />
         ) : activeTab === 'cacheSim' ? (
           <CacheSimulationPage />
+        ) : activeTab === 'prompts' ? (
+          <SystemPromptsPage onBack={() => setActiveTab('settings')} />
         ) : activeTab === 'settings' ? (
           <SettingsPanel
+            onOpenPrompts={() => setActiveTab('prompts')}
             onOpenThemeSettings={() => {
               setActiveTab('theme')
               setDetailKeyId(null)
@@ -937,6 +951,7 @@ export function Dashboard({ onLogout }: DashboardProps) {
           />
         ) : detailCredentialId !== null ? (
           <CredentialDetailPage
+            stateFor={stateFor}
             credentialId={detailCredentialId}
             onBack={() => setDetailCredentialId(null)}
           />
@@ -981,6 +996,7 @@ export function Dashboard({ onLogout }: DashboardProps) {
 
         {/* 凭据列表（自本文件拆出，纯代码搬移） */}
         <CredentialList
+          stateFor={stateFor}
           allCredentials={allCredentials}
           handleQueryCurrentPageInfo={handleQueryCurrentPageInfo}
           queryingInfo={queryingInfo}
@@ -1038,6 +1054,7 @@ export function Dashboard({ onLogout }: DashboardProps) {
 
       {/* 对话框群（自本文件拆出，纯代码搬移） */}
       <DashboardDialogs
+        stateFor={stateFor}
         selectedCredentialId={selectedCredentialId}
         selectedCredential={
           data?.credentials.find((c) => c.id === selectedCredentialId) ?? null
