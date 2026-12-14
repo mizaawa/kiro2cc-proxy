@@ -69,6 +69,46 @@ const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub fn build_release_notes() -> Vec<ReleaseNote> {
     let mut notes = vec![
         ReleaseNote {
+            version: "3.7.4".to_string(),
+            is_latest: false,
+            groups: vec![
+                feat_group(vec![
+                    Bilingual::new(
+                        "设置页新增「系统提示词」：可按 API Key 为 Claude Code 和 Codex 指定系统提示词预设，内置 10 套中英文模板；默认不替换（合并上游）",
+                        "Settings adds System Prompts: assign a preset per API key for Claude Code and Codex, with 10 bilingual templates. Keys keep the client prompt by default (merged from upstream)",
+                    ),
+                    Bilingual::new(
+                        "API Key 行新增「使用密钥」弹窗，一键生成 Claude Code / Codex CLI / OpenCode 客户端配置（合并上游）",
+                        "API key rows add a Use Key dialog that generates Claude Code, Codex CLI and OpenCode client configs (merged from upstream)",
+                    ),
+                ]),
+                improve_group(vec![
+                    Bilingual::new(
+                        "新建 API Key 自创建时刻立即计时，移除「待激活」状态；升级时存量待激活 Key 从升级时刻起算。已禁用 Key 续期改为从保存时刻重新计算（合并上游）",
+                        "New API keys start their countdown at creation and the pending state is removed; existing pending keys start at upgrade time. Renewing a disabled key now counts from the save time (merged from upstream)",
+                    ),
+                    Bilingual::new(
+                        "API Key 创建 / 编辑弹窗布局精简，绑定账号改为可独立滚动的悬浮列表；「缓存策略」与弹窗内滚动保持不变（合并上游）",
+                        "The API key create/edit dialogs are slimmer and account binding uses a floating, independently scrolling list; Cache strategy and in-dialog scrolling are unchanged (merged from upstream)",
+                    ),
+                    Bilingual::new(
+                        "Claude 4.5 的 adaptive 思考请求回退为 enabled 文本协议，思考控制不再丢失（合并上游）",
+                        "Claude 4.5 adaptive thinking requests fall back to the enabled text protocol so thinking control is kept (merged from upstream)",
+                    ),
+                ]),
+                fix_group(vec![
+                    Bilingual::new(
+                        "修复管理员密码校验超时、改密竞态与 401 自动退登边界问题（合并上游 #83）",
+                        "Fix admin password check timeouts, change-password races and automatic logout on 401 (merged from upstream #83)",
+                    ),
+                    Bilingual::new(
+                        "修复管理端账号健康状态误判、续期状态滞留与批量验活重复刷新（合并上游）",
+                        "Fix account health misjudgement, stale renewal state and repeated refreshes during batch verification (merged from upstream)",
+                    ),
+                ]),
+            ],
+        },
+        ReleaseNote {
             version: "3.7.3".to_string(),
             is_latest: false,
             groups: vec![
