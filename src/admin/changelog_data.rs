@@ -69,6 +69,40 @@ const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub fn build_release_notes() -> Vec<ReleaseNote> {
     let mut notes = vec![
         ReleaseNote {
+            version: "3.7.3".to_string(),
+            is_latest: false,
+            groups: vec![
+                feat_group(vec![Bilingual::new(
+                    "使用日志新增请求来源协议标识（Anthropic / OpenAI），表格与 CSV 导出同步展示；对话页标题栏新增刷新当前会话按钮（合并上游）",
+                    "Usage logs show the request protocol (Anthropic / OpenAI) in the table and CSV export; the chat toolbar can reload the current conversation (merged from upstream)",
+                )]),
+                improve_group(vec![
+                    Bilingual::new(
+                        "弹窗内容超出屏幕时改为在弹窗内滚动，标题与底部按钮始终可见，电脑矮屏与手机都不再溢出。API Key 创建 / 编辑、KAM 导入账号与账号编辑面板一并调整，高度按手机可见区域计算。",
+                        "Dialogs taller than the screen now scroll inside the panel, keeping the title and buttons visible on short desktop windows and phones. Covers the API key create/edit, KAM import and account edit dialogs, sized to the visible mobile viewport.",
+                    ),
+                    Bilingual::new(
+                        "创建与编辑 API Key 弹窗改用上游新版布局，新增剩余倒计时、到期预览与额度进度；「缓存策略」移入独立的「缓存上报」分区（合并上游）",
+                        "The API key create/edit dialogs use the upstream redesign with remaining time, expiry preview and quota progress; Cache strategy moves into its own Cache Reporting section (merged from upstream)",
+                    ),
+                    Bilingual::new(
+                        "并入上游全仓审计与热路径优化：API Key 首次使用懒激活、原子写盘、硬件加速 CRC、跨分块 SSE 解析与 HTTP/2 连接保活（合并上游 #82）",
+                        "Includes the upstream audit and hot-path work: lazy API key activation on first use, atomic store writes, hardware CRC, cross-chunk SSE parsing and HTTP/2 keep-alive (merged from upstream #82)",
+                    ),
+                ]),
+                fix_group(vec![
+                    Bilingual::new(
+                        "上游返回 ContentLengthExceededException 时按 max_tokens 正常收尾，流式与非流式一致；大上下文下的短回复不再被误判为空响应（合并上游）",
+                        "ContentLengthExceededException now ends the reply normally with stop_reason max_tokens in both streaming and non-streaming; short replies on large contexts are no longer treated as empty (merged from upstream)",
+                    ),
+                    Bilingual::new(
+                        "修复侧边栏连续切换后偶发回跳、折叠态 logo 无法跳转 GitHub（合并上游）",
+                        "Fix sidebars occasionally flipping back after rapid toggling, and the collapsed logo not opening GitHub (merged from upstream)",
+                    ),
+                ]),
+            ],
+        },
+        ReleaseNote {
             version: "3.7.2".to_string(),
             is_latest: false,
             groups: vec![fix_group(vec![
