@@ -48,7 +48,9 @@ async function main() {
     // Another admin changes the switch while this tab is editing a name. Saving the
     // form must not replay this tab's stale switch values even if it hasn't refetched.
     const name = page.getByRole('textbox', { name: '配置名称', exact: true })
-    await name.fill('browser edited')
+    // A maximum-length saved name must not give the mobile grid an implicit min-content width.
+    const longName = 'W'.repeat(32)
+    await name.fill(longName)
     const other = await page.request.patch(origin + '/api/admin/cache-profiles/' + saved.id, {
       headers: { 'x-api-key': process.env.CACHE_FIXTURE_ADMIN }, data: { zeroCacheOnNonStream: false },
     })
@@ -64,7 +66,27 @@ async function main() {
     await page.reload(); await nav.click(); await site.waitFor()
     await page.waitForFunction(() => document.querySelector('[aria-label="同步请求不计缓存（所有 API Key）"]')?.getAttribute('aria-checked') === 'true')
     assert.equal(await toggle.getAttribute('aria-checked'), 'false')
-    console.log('Browser: draft isolation, stale parameter save, global override and reload verified.')
+    await page.getByText(longName, { exact: true }).waitFor()
+    for (const width of [320, 375, 390, 430]) {
+      await page.setViewportSize({ width, height: 800 })
+      // Wait for the desktop sidebar's margin transition before measuring the mobile layout.
+      await page.waitForFunction(() => getComputedStyle(document.querySelector('main')).marginLeft === '0px')
+      // The rules can scroll inside their card, but the page must not move with them.
+      const layout = await page.locator('main .overflow-x-auto').evaluate(scroller => {
+        scroller.scrollLeft = scroller.scrollWidth
+        window.scrollTo(document.documentElement.scrollWidth, 0)
+        return {
+          viewport: document.documentElement.clientWidth,
+          page: document.documentElement.scrollWidth,
+          pageX: window.scrollX,
+          rulesX: scroller.scrollLeft,
+        }
+      })
+      assert.equal(layout.page, layout.viewport, `Page overflow at ${width}px`)
+      assert.equal(layout.pageX, 0)
+      assert.ok(layout.rulesX > 0, `Rules should remain scrollable at ${width}px`)
+    }
+    console.log('Browser: draft isolation, stale parameter save, global override, reload and mobile layout verified.')
   } finally { await browser.close() }
 }
 main().catch(e => { console.error(e.message); process.exitCode = 1 })

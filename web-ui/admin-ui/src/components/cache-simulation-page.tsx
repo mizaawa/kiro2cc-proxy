@@ -263,7 +263,7 @@ export function CacheSimulationPage() {
   )
 
   const profileList = (
-    <section className="xl:sticky xl:top-4 xl:self-start">
+    <section className="min-w-0 xl:sticky xl:top-4 xl:self-start">
       <div className={`${SET_CAP} justify-between`}>
         <span className="flex items-center gap-2">
           <span className="grid size-5 shrink-0 place-items-center rounded-[5px] bg-surface-3/80 text-ink-2">
@@ -300,7 +300,7 @@ export function CacheSimulationPage() {
             <RefreshCw className="size-4 animate-spin" aria-hidden="true" />
           </div>
         ) : (
-          <ul className="grid gap-0.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-1" aria-label={t('outboundCache.capProfiles')}>
+          <ul className="grid grid-cols-1 gap-0.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-1" aria-label={t('outboundCache.capProfiles')}>
             {list.map((p) => {
               const active = p.id === selectedId
               const sum = profileSummary(p)
@@ -439,7 +439,7 @@ export function CacheSimulationPage() {
             </div>
             <div className={SET_CARD}>
               <div className="px-[18px] pb-1 pt-3.5 text-[11.5px] leading-[1.5] text-ink-3">{t('outboundCache.rulesDesc')}</div>
-              <div className="overflow-x-auto">
+              <div className="overflow-x-auto overscroll-x-contain">
                 <div className="min-w-[720px] px-[18px] pb-2">
                   <div className={`${RULE_GRID} border-b-[0.5px] border-hairline py-2.5`} role="row">
                     <span className={RULE_TH}>#</span>

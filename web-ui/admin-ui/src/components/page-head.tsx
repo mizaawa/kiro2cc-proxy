@@ -22,8 +22,8 @@ export function PageHead({ crumb, title, note, actions, onBack }: PageHeadProps)
   return (
     <div className="mb-5 flex flex-wrap items-end gap-4">
       {/* md+ 允许左侧占据弹性余量并先让副标题折行，避免整体提前把右侧操作条挤到第二行；
-          保留默认 min-width: auto（不加 min-w-0），防止标题本身被挤压 */}
-      <div className="md:flex-1">
+          窄屏限制为一整行的宽度，让长副标题在行内省略而不撑宽页面 */}
+      <div className="max-md:max-w-full md:flex-1">
         {/* 仅当面包屑末级与 h1 同文案时才对读屏隐藏（避免连读两次）；
             末级文案与标题不一致的页面必须保留导航层级可读 */}
         {crumb.length > 0 && (
