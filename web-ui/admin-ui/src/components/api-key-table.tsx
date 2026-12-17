@@ -5,7 +5,7 @@ import { Loader2, SearchX } from 'lucide-react'
 import { DataCheckbox, PANEL, TH_BASE, TableScroll } from '@/components/table-kit'
 
 /** 列宽（设计稿 #p-keys colgroup）：名称列为 undefined = auto，吃掉剩余宽度 */
-const COLUMN_WIDTHS: (number | undefined)[] = [34, undefined, 200, 88, 150, 168, 108, 76, 112, 124]
+const COLUMN_WIDTHS: (number | undefined)[] = [34, undefined, 200, 88, 150, 168, 108, 76, 168, 112, 124]
 /** 空状态行需要横跨全部列 */
 export const API_KEY_TABLE_COLUMNS = COLUMN_WIDTHS.length
 
@@ -20,8 +20,9 @@ const COLUMNS: { labelKey: string; num?: boolean }[] = [
   { labelKey: 'apiKeys.colStatus' },
   { labelKey: 'apiKeys.colBound' },
   { labelKey: 'apiKeys.colSpendLimit' },
-  { labelKey: 'apiKeys.colRequests', num: true },
+  { labelKey: 'apiKeys.colListRequests', num: true },
   { labelKey: 'apiKeys.colRpm', num: true },
+  { labelKey: 'apiKeys.colUsage' },
   { labelKey: 'apiKeys.colActivated' },
   { labelKey: 'apiKeys.colOps', num: true },
 ]
@@ -58,7 +59,7 @@ export function ApiKeyTable({
           md:min-h-0：矮桌面视口下允许表体收缩，否则最小高度会把兄弟节点页脚挤出外壳被裁剪。
           min-h-[200px] 而非 199：空态行实测 199.5px，取整到 199 会让数据到达后收缩 0.5px（docH 舍入成 1px 跳动） */}
       <TableScroll className="max-h-[70vh] min-h-[200px] flex-1 overflow-y-auto md:min-h-0 md:max-h-none">
-        <table className="w-full border-separate border-spacing-0">
+        <table className="w-full border-separate border-spacing-0 lg:max-2xl:[&_th]:px-1.5 lg:max-2xl:[&_td]:px-1.5">
           <colgroup>
             {COLUMN_WIDTHS.map((width, index) => (
               <col key={index} style={width ? { width } : undefined} />

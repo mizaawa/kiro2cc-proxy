@@ -1394,6 +1394,47 @@ async fn test_summary_for_credential_accumulates_credits_saved_only_with_real_cr
     cleanup_usage_path(&path);
 }
 
+#[tokio::test]
+async fn test_all_summaries_credit_windows_by_key() {
+    use chrono::Duration;
+
+    let path = temp_usage_path("all_summary_windows");
+    let tracker = UsageTracker::load(&path).unwrap();
+    let start = utc_at("2026-01-31T16:00:00Z"); // 北京时间 2 月 1 日零点
+    let yesterday = start - Duration::seconds(1);
+    let first = start - Duration::days(29);
+    let before = first - Duration::seconds(1);
+    let tomorrow = start + Duration::days(1);
+    inject_key_record_at(&tracker, 3, Some(5), start, 1.0, Some(0.25));
+    inject_key_record_at(&tracker, 3, Some(6), yesterday, 1.0, Some(0.5));
+    inject_key_record_at(&tracker, 3, None, first, 1.0, Some(1.0));
+    inject_key_record_at(&tracker, 3, None, before, 1.0, Some(2.0));
+    inject_key_record_at(&tracker, 3, None, tomorrow, 1.0, Some(4.0));
+    inject_key_record_at(&tracker, 4, Some(5), start, 1.0, None);
+
+    let all = serde_json::to_value(tracker.get_all_summaries_at(start)).unwrap();
+    assert_eq!(all[0]["apiKeyId"], 3);
+    assert_eq!(all[0]["todayCredits"], 0.25);
+    assert_eq!(all[0]["last30DaysCredits"], 1.75);
+    assert_eq!(all[0]["totalCredits"], 7.75);
+    let expected = get_k_ref("claude-opus-4.6");
+    assert_eq!(all[1]["todayCredits"], expected);
+    assert_eq!(all[1]["last30DaysCredits"], expected);
+
+    let next = tracker.get_all_summaries_at(tomorrow);
+    assert_eq!(next[0].today_credits, Some(4.0));
+    assert_eq!(next[0].last_30_days_credits, Some(4.75));
+
+    let single = serde_json::to_value(tracker.get_summary(3)).unwrap();
+    assert!(single.get("todayCredits").is_none());
+    assert!(single.get("last30DaysCredits").is_none());
+    tracker.reset(3).unwrap();
+    let remaining = tracker.get_all_summaries_at(start);
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].api_key_id, 4);
+    cleanup_usage_path(&path);
+}
+
 /// key range：零记录返回零值汇总（from/to 仍为合法区间，不报错）
 #[tokio::test]
 async fn test_range_summary_for_key_zero_when_no_records() {

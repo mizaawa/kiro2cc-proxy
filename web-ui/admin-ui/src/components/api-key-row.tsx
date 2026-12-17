@@ -24,7 +24,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { quotaTone as quotaGradTone } from '@/components/ui/progress'
-import { formatCompactToken, localeTag } from '@/lib/locale'
+import { formatCompactToken, formatCredits, localeTag } from '@/lib/locale'
 import type { ApiKeyItem, UsageSummary } from '@/types/api'
 
 export type KeyStatus = 'active' | 'disabled' | 'expired'
@@ -56,6 +56,7 @@ export interface ApiKeyRowProps {
   /** >0 且 ≤7 天时给出剩余天数，触发到期警示徽章 */
   expiringInDays: number | null
   usage?: UsageSummary
+  usageReady: boolean
   rpm: number
   bound: { label: string; balance: string | null }[]
   selected: boolean
@@ -84,6 +85,7 @@ export function ApiKeyRow({
   statusTitle,
   expiringInDays,
   usage,
+  usageReady,
   rpm,
   bound,
   selected,
@@ -105,6 +107,11 @@ export function ApiKeyRow({
   const visual = STATUS_VISUAL[status]
   const dimmed = status === 'disabled' || status === 'expired'
   const requests = usage?.totalRequests ?? 0
+  const formatUsage = (credits?: number) => {
+    // 查询成功但没有该 Key 表示无记录；旧接口缺字段不等于零。
+    if (!usageReady || (usage && credits == null)) return '—'
+    return `${formatCredits(credits ?? 0)} cr`
+  }
   const used = apiKey.limitUnit === 'credits' ? usage?.totalCredits ?? 0 : usage?.totalCost ?? 0
   const percent = apiKey.spendingLimit && apiKey.spendingLimit > 0 ? (used / apiKey.spendingLimit) * 100 : 0
   const remainingPct = Math.min(100, Math.max(0, 100 - percent))
@@ -234,26 +241,25 @@ export function ApiKeyRow({
         )}
       </td>
 
-      {/* 请求数（原「请求 / 失败」降级：后端无失败计数）；副行 ↑in / ↓out 紧凑 SI 缩写 */}
+      {/* 请求次数；输入、输出 Token 分行显示，悬停查看完整数值 */}
       <td className={`${CELL} text-right`}>
         <div className="font-mono text-[12px] font-semibold tabular-nums text-ink">
           {requests.toLocaleString(localeTag())}
           <span className="ml-0.5 text-[10px] font-normal text-ink-3">{t('apiKeys.requestsUnit')}</span>
         </div>
         <div
-          className="mt-0.5 flex items-center justify-end gap-1.5 font-mono text-[10.5px] tabular-nums text-ink-3"
+          className="mt-0.5 whitespace-nowrap font-mono text-[10.5px] font-medium tabular-nums"
           title={t('apiKeys.tokenIoTitle', {
             input: (usage?.totalInputTokens ?? 0).toLocaleString(localeTag()),
             output: (usage?.totalOutputTokens ?? 0).toLocaleString(localeTag()),
           })}
         >
-          <span className="font-medium text-blue-700 dark:text-blue-300">
-            ↑{formatCompactToken(usage?.totalInputTokens ?? 0)}
-          </span>
-          <span className="opacity-40">/</span>
-          <span className="font-medium text-ok">
-            ↓{formatCompactToken(usage?.totalOutputTokens ?? 0)}
-          </span>
+          <div className="text-blue-700 dark:text-blue-300">
+            {t('apiKeys.tokenInput', { value: formatCompactToken(usage?.totalInputTokens ?? 0) })}
+          </div>
+          <div className="text-ok">
+            {t('apiKeys.tokenOutput', { value: formatCompactToken(usage?.totalOutputTokens ?? 0) })}
+          </div>
         </div>
       </td>
 
@@ -264,6 +270,19 @@ export function ApiKeyRow({
         ) : (
           <span className="text-ink-3">—</span>
         )}
+      </td>
+
+      <td className={CELL}>
+        <div className="space-y-0.5 whitespace-nowrap text-left text-[11.5px] text-ink-3">
+          <div>
+            {t('apiKeys.usageToday')}
+            <span className="font-mono font-semibold tabular-nums text-ink">{formatUsage(usage?.todayCredits)}</span>
+          </div>
+          <div>
+            {t('apiKeys.usageLast30Days')}
+            <span className="font-mono font-semibold tabular-nums text-ink">{formatUsage(usage?.last30DaysCredits)}</span>
+          </div>
+        </div>
       </td>
 
       {/* 启用时间（原「最后使用」降级：后端无 lastUsedAt） */}

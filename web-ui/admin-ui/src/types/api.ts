@@ -243,6 +243,8 @@ export interface UsageSummary {
   totalCost: number
   totalCredits: number
   totalCreditsSaved?: number
+  todayCredits?: number
+  last30DaysCredits?: number
   byModel: ModelUsage[]
 }
 
