@@ -69,6 +69,40 @@ const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub fn build_release_notes() -> Vec<ReleaseNote> {
     let mut notes = vec![
         ReleaseNote {
+            version: "3.7.5".to_string(),
+            is_latest: false,
+            groups: vec![
+                feat_group(vec![
+                    Bilingual::new(
+                        "API Key 列表新增今日和近 30 天的 Credits 用量，统一按北京时间统计，输入与输出 Token 分行展示（合并上游 v3.6.12）",
+                        "The API key list now shows Credits for today and the last 30 days in UTC+8, with input and output tokens on separate lines (upstream v3.6.12)",
+                    ),
+                    Bilingual::new(
+                        "账号管理页在没有账号时显示添加与导入引导，适配明暗主题（合并上游）",
+                        "The empty account list now offers shortcuts to add or import accounts in both light and dark themes (upstream)",
+                    ),
+                ]),
+                improve_group(vec![Bilingual::new(
+                    "启用管理端时，服务启动后会在后台更新并校验 IP 归属地库。管理端和用户端自动刷新归属地，更新失败时保留可用的本地库（合并上游）",
+                    "With the admin panel enabled, the server updates and validates the IP geolocation database after startup. Both panels refresh automatically and keep using the existing database if the update fails (upstream)",
+                )]),
+                fix_group(vec![
+                    Bilingual::new(
+                        "修复手机端「缓存模拟」页右侧可滑出空白的问题。长说明和配置名不再撑宽页面，规则表仍可在卡片内横向滑动",
+                        "Fixed blank space to the right of Cache Simulation on mobile. Long descriptions and profile names no longer widen the page, and the rules still scroll horizontally within their card",
+                    ),
+                    Bilingual::new(
+                        "修复超过 64 个字符的 MCP 工具名导致的上游 400 错误，发送前缩短名称，返回时还原（合并上游 #84）",
+                        "Fixed upstream 400 errors for MCP tool names longer than 64 characters by shortening them before sending and restoring them in responses (upstream #84)",
+                    ),
+                    Bilingual::new(
+                        "关闭添加账号或 KAM 导入弹窗后恢复键盘焦点，保留移动端弹窗内部滚动（合并上游）",
+                        "Closing the add-account or KAM import dialog restores keyboard focus while preserving in-dialog scrolling on mobile (upstream)",
+                    ),
+                ]),
+            ],
+        },
+        ReleaseNote {
             version: "3.7.4".to_string(),
             is_latest: false,
             groups: vec![
