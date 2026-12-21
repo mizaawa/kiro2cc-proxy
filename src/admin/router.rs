@@ -13,15 +13,16 @@ use super::{
         create_api_key, delete_api_key, download_credential_usage_records,
         download_key_usage_records, download_usage_records, get_admin_models, get_all_usage,
         get_credential_7days_summary, get_credential_30days_summary, get_credential_models,
-        get_credential_today_summary, get_credential_usage_records, get_credential_usage_summary,
-        get_daily_usage, get_daily_usage_records, get_failure_logs, get_key_usage,
-        get_key_usage_range, get_key_usage_records, get_rpm, get_server_info, get_throttle_logs,
-        get_usage_by_model, get_usage_records, list_api_keys, reset_key_usage, update_api_key,
+        get_credential_today_summary, get_credential_usage_records, get_credential_usage_stats,
+        get_credential_usage_summary, get_daily_usage, get_daily_usage_records, get_failure_logs,
+        get_key_usage, get_key_usage_range, get_key_usage_records, get_rpm, get_server_info,
+        get_throttle_logs, get_usage_by_model, get_usage_records, list_api_keys, reset_key_usage,
+        update_api_key,
     },
     changelog::get_changelog,
     chat_session_handler::{
         clear_chat_sessions, create_chat_session, delete_chat_session, get_chat_session,
-        list_chat_sessions, update_chat_session,
+        list_chat_sessions, search_chat_sessions, update_chat_session,
     },
     dump_handler::{
         clear_dump_files_handler, download_dump_archive, download_dump_file,
@@ -31,13 +32,15 @@ use super::{
         add_credential, create_cache_profile, delete_cache_profile, delete_credential,
         export_credentials, get_all_credentials, get_auth_keys, get_cli_protocol,
         get_client_token_passthrough, get_credential_balance, get_debug_logs, get_dump_kiro_body,
-        get_geo_batch, get_global_sync_zero, get_load_balancing_mode, get_runtime_config,
-        get_show_session_credits, get_suggestion_mode, get_thinking_as_text, get_thinking_collapse,
-        list_cache_profiles, patch_cache_profile, put_global_sync_zero, refresh_model_counts,
-        reset_failure_count, set_auth_keys, set_cli_protocol, set_client_token_passthrough,
-        set_credential_disabled, set_credential_priority, set_debug_logs, set_dump_kiro_body,
-        set_load_balancing_mode, set_runtime_config, set_show_session_credits, set_suggestion_mode,
-        set_thinking_as_text, set_thinking_collapse, update_cache_profile, update_credential,
+        get_geo_batch, get_global_sync_zero, get_load_balancing_mode, get_redact_personal,
+        get_redact_secrets, get_runtime_config, get_show_session_credits, get_suggestion_mode,
+        get_thinking_as_text, get_thinking_collapse, list_cache_profiles, patch_cache_profile,
+        put_global_sync_zero, refresh_model_counts, reset_failure_count, set_auth_keys,
+        set_cli_protocol, set_client_token_passthrough, set_credential_disabled,
+        set_credential_priority, set_debug_logs, set_dump_kiro_body, set_load_balancing_mode,
+        set_redact_personal, set_redact_secrets, set_runtime_config, set_show_session_credits,
+        set_suggestion_mode, set_thinking_as_text, set_thinking_collapse, test_connection,
+        update_cache_profile, update_credential,
     },
     kiro_login::{
         finish_kiro_social_login, poll_kiro_device_login, start_kiro_device_login,
@@ -85,6 +88,7 @@ pub fn create_admin_router(state: AdminState) -> Router {
         .route("/credentials/{id}/priority", post(set_credential_priority))
         .route("/credentials/{id}/reset", post(reset_failure_count))
         .route("/credentials/{id}/balance", get(get_credential_balance))
+        .route("/credentials/{id}/test-connection", get(test_connection))
         .route("/credentials/{id}/models", get(get_credential_models))
         .route(
             "/credentials/{id}/usage/records",
@@ -109,6 +113,10 @@ pub fn create_admin_router(state: AdminState) -> Router {
         .route(
             "/credentials/{id}/usage/summary",
             get(get_credential_usage_summary),
+        )
+        .route(
+            "/credentials/{id}/usage/stats",
+            get(get_credential_usage_stats),
         )
         .route("/credentials/{id}/throttle-logs", get(get_throttle_logs))
         .route("/credentials/{id}/failure-logs", get(get_failure_logs))
@@ -152,6 +160,14 @@ pub fn create_admin_router(state: AdminState) -> Router {
                 .delete(delete_cache_profile),
         )
         .route(
+            "/config/redact-secrets",
+            get(get_redact_secrets).put(set_redact_secrets),
+        )
+        .route(
+            "/config/redact-personal",
+            get(get_redact_personal).put(set_redact_personal),
+        )
+        .route(
             "/config/cli-protocol",
             get(get_cli_protocol).put(set_cli_protocol),
         )
@@ -166,6 +182,64 @@ pub fn create_admin_router(state: AdminState) -> Router {
         .route(
             "/config/runtime",
             get(get_runtime_config).put(set_runtime_config),
+        )
+        .route(
+            "/config/codex-enabled",
+            get(crate::codex::admin::get_enabled).put(crate::codex::admin::put_enabled),
+        )
+        .route("/codex/accounts", get(crate::codex::admin::list_accounts))
+        .route(
+            "/codex/accounts/import",
+            post(crate::codex::admin::import_accounts),
+        )
+        .route(
+            "/codex/accounts/{id}",
+            delete(crate::codex::admin::delete_account),
+        )
+        .route(
+            "/codex/accounts/{id}/disabled",
+            post(crate::codex::admin::set_disabled),
+        )
+        .route(
+            "/codex/accounts/{id}/reset",
+            post(crate::codex::admin::reset_account),
+        )
+        .route(
+            "/codex/accounts/{id}/reset-credits",
+            get(crate::codex::admin::get_reset_credits).post(crate::codex::admin::reset_credits),
+        )
+        .route(
+            "/codex/accounts/{id}/refresh",
+            post(crate::codex::admin::refresh_account),
+        )
+        .route(
+            "/codex/accounts/{id}/official-usage",
+            get(crate::codex::admin::official_usage),
+        )
+        .route(
+            "/codex/accounts/{id}/usage/stats",
+            get(super::api_keys::get_codex_usage_stats),
+        )
+        .route(
+            "/codex/accounts/{id}/usage",
+            post(crate::codex::admin::refresh_usage),
+        )
+        .route(
+            "/codex/accounts/{id}/test",
+            post(crate::codex::admin::test_account),
+        )
+        .route("/codex/models", get(crate::codex::admin::list_models))
+        .route(
+            "/codex/account-models",
+            get(crate::codex::admin::account_models),
+        )
+        .route(
+            "/codex/oauth/auth-url",
+            post(crate::codex::admin::start_login),
+        )
+        .route(
+            "/codex/oauth/exchange",
+            post(crate::codex::admin::finish_login),
         )
         .route("/server-info", get(get_server_info))
         .route("/api-keys", get(list_api_keys).post(create_api_key))
@@ -226,6 +300,9 @@ pub fn create_admin_router(state: AdminState) -> Router {
                 .post(create_chat_session)
                 .delete(clear_chat_sessions),
         )
+        // 必须声明在 /chat/sessions/{id} 之前：axum 0.8 虽能区分静态段与参数段，
+        // 但把静态路径放在前面可避免阅读时误判 /search 会被当作会话 ID
+        .route("/chat/sessions/search", get(search_chat_sessions))
         .route(
             "/chat/sessions/{id}",
             get(get_chat_session)
@@ -259,7 +336,7 @@ mod tests {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let keys = crate::model::api_key::ApiKeyManager::load(dir.join("keys.json")).unwrap();
         let key = keys
-            .create("one".into(), None, None, None, None, None, None)
+            .create("one".into(), None, None, None, None, None, None, None)
             .unwrap();
         let manager = MultiTokenManager::new(Config::default(), vec![], None, None, false).unwrap();
         let mut state = AdminState::new(

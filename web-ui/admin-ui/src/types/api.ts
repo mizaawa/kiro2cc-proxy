@@ -210,6 +210,7 @@ export interface ApiKeyItem {
   boundCredentialIds?: number[]
   /** 缓存策略：选用的缓存配置 ID；缺省为透传 */
   cacheProfileId?: string
+  boundCodexIds?: number[]
 }
 
 export interface CreateApiKeyRequest {
@@ -220,6 +221,7 @@ export interface CreateApiKeyRequest {
   durationDays?: number | null
   boundCredentialIds?: number[] | null
   cacheProfileId?: string | null
+  boundCodexIds?: number[] | null
 }
 
 export interface UpdateApiKeyRequest {
@@ -232,6 +234,7 @@ export interface UpdateApiKeyRequest {
   boundCredentialIds?: number[] | null
   /** 缺失 = 不修改，null = 改为透传 */
   cacheProfileId?: string | null
+  boundCodexIds?: number[] | null
 }
 
 // API Key 用量汇总
@@ -303,6 +306,17 @@ export interface ChatSession<M = unknown> extends Omit<ChatSessionMeta, 'message
   messages: M[]
 }
 
+/** 会话搜索结果（后端 ChatSessionSearchHit）：元数据 + 命中位置 */
+export interface ChatSessionSearchHit extends ChatSessionMeta {
+  matched: 'title' | 'content'
+  /** 命中片段；标题命中时为空字符串 */
+  snippet: string
+  /** 片段内命中词起始下标（字符数），标题命中为 null */
+  snippetStart: number | null
+  /** 片段内命中词长度（字符数），标题命中为 null */
+  snippetLen: number | null
+}
+
 // 更新日志（字段名与后端 AdminReleaseNote 结构体保持一致，非 camelCase）
 export interface BilingualText {
   zh: string
@@ -335,6 +349,12 @@ export interface RpmSnapshot {
 
 // 单条原始请求记录
 export interface UsageRecord {
+  /** API Key ID（0 表示主密钥） */
+  apiKeyId?: number
+  /** API Key 名称（仅管理端返回） */
+  apiKeyName?: string
+  /** API Key 脱敏串（仅管理端返回） */
+  apiKeyMasked?: string
   model: string
   inputTokens: number
   outputTokens: number
@@ -361,6 +381,10 @@ export interface UsageRecord {
   errorMessage?: string
   /** 入口协议：anthropic / openai；缺省表示旧数据 */
   protocol?: ApiProtocol
+  /** 模型公开定价（仅管理端返回，未收录模型缺省） */
+  pricing?: ModelPricing | null
+  /** 由 Codex 账号池处理：没有 Kiro credits，界面只展示美元估算 */
+  isCodex?: boolean
 }
 
 /** 请求入口协议 */
@@ -381,6 +405,7 @@ export interface UsageRecordsResponse {
 // 使用日志过滤条件（按 API Key 与/或 账号过滤）
 export interface UsageLogFilter {
   apiKeyId?: number | null
+  /** 界面选择值：Kiro 为正，Codex 为负；仅在请求边界转换为各自的参数。 */
   credentialId?: number | null
 }
 
@@ -431,6 +456,92 @@ export interface CredentialRangeSummary {
   totalCost: number
   totalCredits: number
   totalCreditsSaved?: number
+}
+
+// 单账号用量详情统计（后端 /credentials/:id/usage/stats）
+export interface CredentialUsageDayStat {
+  date: string
+  requests: number
+  inputTokens: number
+  outputTokens: number
+  cacheReadTokens: number
+  credits: number
+  creditsSaved: number
+}
+
+export interface CredentialUsageTodayStat {
+  date: string
+  requests: number
+  inputTokens: number
+  outputTokens: number
+  credits: number
+}
+
+export interface CredentialUsageHighlightDay {
+  date: string
+  requests: number
+  credits: number
+}
+
+export interface CredentialUsageModelStat {
+  model: string
+  requests: number
+  inputTokens: number
+  outputTokens: number
+  cacheReadTokens: number
+  credits: number
+  creditsSaved: number
+}
+
+export interface CredentialUsageKeyStat {
+  apiKeyId: number
+  apiKeyName: string | null
+  apiKeyMasked: string | null
+  requests: number
+  inputTokens: number
+  outputTokens: number
+  credits: number
+}
+
+export interface UsageQualityStats {
+  completedRequests: number
+  failedRequests: number
+  clientAbortedRequests: number
+  errorRate: number
+  avgDurationMs: number
+  avgFirstTokenMs: number
+  p95DurationMs: number
+  durationSamples: number
+  firstTokenSamples: number
+  streamRequests: number
+  streamRate: number
+  thinkingTokens: number
+  thinkingTokenRate: number
+}
+
+export interface CredentialUsageStats {
+  credentialId: number
+  periodDays: number
+  fromDate: string
+  toDate: string
+  activeDays: number
+  totalRequests: number
+  totalInputTokens: number
+  totalOutputTokens: number
+  totalCacheReadTokens: number
+  totalCredits: number
+  totalCreditsSaved: number
+  cacheHitRate: number
+  avgDailyRequests: number
+  avgDailyTokens: number
+  avgDailyCredits: number
+  today: CredentialUsageTodayStat
+  highestCreditsDay: CredentialUsageHighlightDay | null
+  highestRequestDay: CredentialUsageHighlightDay | null
+  history: CredentialUsageDayStat[]
+  models: CredentialUsageModelStat[]
+  byApiKey: CredentialUsageKeyStat[]
+  quality: UsageQualityStats
 }
 
 // 单条限流日志记录

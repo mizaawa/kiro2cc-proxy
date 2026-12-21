@@ -61,6 +61,8 @@ interface CredentialListProps {
   setFailureLogCredentialId: (id: number) => void
   setThrottleLogCredentialId: (id: number) => void
   onViewModels: (id: number) => void
+  onTestConnection: (id: number) => void
+  onViewUsage: (id: number) => void
   handleViewBalance: (id: number) => void
   setDetailCredentialId: (id: number) => void
   handleRefetchBalance: (id: number) => void
@@ -112,6 +114,8 @@ export function CredentialList({
   setFailureLogCredentialId,
   setThrottleLogCredentialId,
   onViewModels,
+  onTestConnection,
+  onViewUsage,
   handleViewBalance,
   setDetailCredentialId,
   handleRefetchBalance,
@@ -211,6 +215,8 @@ export function CredentialList({
                   onViewFailureLog={(id) => setFailureLogCredentialId(id)}
                   onViewThrottleLog={(id) => setThrottleLogCredentialId(id)}
                   onViewModels={onViewModels}
+                  onTestConnection={onTestConnection}
+                  onViewUsage={onViewUsage}
                   onViewBalance={handleViewBalance}
                   onViewDetail={(id) => setDetailCredentialId(id)}
                   onRefetchBalance={handleRefetchBalance}

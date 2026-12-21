@@ -2,7 +2,7 @@
 import { useState } from 'react'
 import { toast } from '@/lib/toast'
 import { useTranslation } from 'react-i18next'
-import { Bug, Download, FileText, History, Info, Monitor, Pencil, Palette, Server, ShieldCheck } from 'lucide-react'
+import { Bug, Cpu, Download, FileText, History, Info, Monitor, Pencil, Palette, Server, ShieldCheck } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { PageHead } from '@/components/page-head'
@@ -15,12 +15,14 @@ import {
   useThinkingAsText, useSetThinkingAsText,
   useThinkingCollapse, useSetThinkingCollapse,
   useShowSessionCredits, useSetShowSessionCredits,
+  useRedact, useSetRedact,
   useCliProtocol, useSetCliProtocol,
   useDumpKiroBody, useSetDumpKiroBody,
   useDebugLogs, useSetDebugLogs,
   useRuntimeConfig, useSetRuntimeConfig,
   useAuthKeys, useSetAuthKeys,
 } from '@/hooks/use-credentials'
+import { useCodexEnabled, useSetCodexEnabled } from '@/hooks/use-codex'
 import { extractErrorMessage } from '@/lib/utils'
 import { useWindowScrolled } from '@/hooks/use-window-scrolled'
 import { LANG_STORAGE_KEY } from '@/i18n'
@@ -54,12 +56,18 @@ export function SettingsPanel({
   const { mutate: setThinkingCollapse, isPending: isSettingThinkingCollapse } = useSetThinkingCollapse()
   const { data: showSessionCreditsData, isError: showSessionCreditsError, isLoading: isLoadingShowSessionCredits } = useShowSessionCredits()
   const { mutate: setShowSessionCredits, isPending: isSettingShowSessionCredits } = useSetShowSessionCredits()
+  const { data: redactSecretsData, isError: redactSecretsError, isLoading: isLoadingRedactSecrets } = useRedact('secrets')
+  const { mutate: setRedactSecrets, isPending: isSettingRedactSecrets } = useSetRedact('secrets')
+  const { data: redactPersonalData, isError: redactPersonalError, isLoading: isLoadingRedactPersonal } = useRedact('personal')
+  const { mutate: setRedactPersonal, isPending: isSettingRedactPersonal } = useSetRedact('personal')
   const { data: cliProtocolData, isError: cliProtocolError, isLoading: isLoadingCliProtocol } = useCliProtocol()
   const { mutate: setCliProtocolMut, isPending: isSettingCliProtocol } = useSetCliProtocol()
   const { data: dumpKiroBodyData, isError: dumpKiroBodyError, isLoading: isLoadingDumpKiroBody } = useDumpKiroBody()
   const { mutate: setDumpKiroBody, isPending: isSettingDumpKiroBody } = useSetDumpKiroBody()
   const { data: debugLogsData, isError: debugLogsError, isLoading: isLoadingDebugLogs } = useDebugLogs()
   const { mutate: setDebugLogsMut, isPending: isSettingDebugLogs } = useSetDebugLogs()
+  const { data: codexEnabledData, isError: codexEnabledError, isLoading: isLoadingCodexEnabled } = useCodexEnabled()
+  const { mutate: setCodexEnabledMut, isPending: isSettingCodexEnabled } = useSetCodexEnabled()
   const { data: authKeysData, isLoading: isLoadingAuthKeys } = useAuthKeys()
   const { mutate: setAuthKeysMut, isPending: isSettingAuthKeys } = useSetAuthKeys()
   const [adminPswDraft, setAdminPswDraft] = useState('')
@@ -308,6 +316,32 @@ export function SettingsPanel({
               }
             />
           </Row>
+          <Row label={t('settings.redactSecrets')} desc={redactSecretsError ? t('common.loadFailed') : t('settings.redactSecretsDesc')}>
+            <Sw
+              label={t('settings.redactSecrets')}
+              on={!!redactSecretsData?.enabled}
+              disabled={redactSecretsError || isLoadingRedactSecrets || isSettingRedactSecrets}
+              onToggle={() =>
+                setRedactSecrets(!redactSecretsData?.enabled, {
+                  onSuccess: (d) => toast.success(d.message),
+                  onError: (e) => toast.error(extractErrorMessage(e)),
+                })
+              }
+            />
+          </Row>
+          <Row label={t('settings.redactPersonal')} desc={redactPersonalError ? t('common.loadFailed') : t('settings.redactPersonalDesc')}>
+            <Sw
+              label={t('settings.redactPersonal')}
+              on={!!redactPersonalData?.enabled}
+              disabled={redactPersonalError || isLoadingRedactPersonal || isSettingRedactPersonal}
+              onToggle={() =>
+                setRedactPersonal(!redactPersonalData?.enabled, {
+                  onSuccess: (d) => toast.success(d.message),
+                  onError: (e) => toast.error(extractErrorMessage(e)),
+                })
+              }
+            />
+          </Row>
           <Row label={t('settings.writeChunkingMaxLines')} desc={t('settings.writeChunkingMaxLinesDesc')}>
             {editingRuntime === 'chunkLines' ? (
               runtimeEditor(
@@ -435,6 +469,22 @@ export function SettingsPanel({
               <Palette aria-hidden="true" />
               {t('dashboard.navTheme')}
             </Button>
+          </Row>
+        </Section>
+
+        <Section icon={Cpu} title={t('settings.capOther')}>
+          <Row label={t('settings.codexEnabled')} desc={codexEnabledError ? t('common.loadFailed') : t('settings.codexEnabledDesc')}>
+            <Sw
+              label={t('settings.codexEnabled')}
+              on={!!codexEnabledData?.enabled}
+              disabled={codexEnabledError || isLoadingCodexEnabled || isSettingCodexEnabled}
+              onToggle={() =>
+                setCodexEnabledMut(!codexEnabledData?.enabled, {
+                  onSuccess: (d) => toast.success(d.message),
+                  onError: (e) => toast.error(extractErrorMessage(e)),
+                })
+              }
+            />
           </Row>
         </Section>
 

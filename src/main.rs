@@ -6,6 +6,7 @@ mod admin;
 mod admin_ui;
 mod anthropic;
 mod cache;
+mod codex;
 mod common;
 mod http_client;
 mod http_server;
@@ -16,6 +17,7 @@ mod model;
 mod openai;
 #[cfg(test)]
 mod perf_bench;
+mod redact;
 pub mod token;
 mod user;
 mod user_ui;
@@ -129,6 +131,14 @@ async fn main() {
         tracing::info!(
             "会话 credits 汇总行已开启（showSessionCredits=true）：每次对话结束时在回复末尾展示 turn / session 消耗"
         );
+    }
+    redact::set_redact_secrets(config.redact_secrets);
+    redact::set_redact_personal(config.redact_personal);
+    let redact_dir = std::path::Path::new(&config_path)
+        .parent()
+        .unwrap_or(std::path::Path::new("."));
+    if let Err(e) = redact::init(&redact_dir.join("redact.key")) {
+        tracing::error!("隐私脱敏引擎初始化失败: {e}；开启脱敏的请求将返回 503");
     }
     anthropic::set_write_chunking_max_lines(config.write_chunking_max_lines);
     anthropic::set_kiro_body_dump_enabled(config.dump_kiro_body);
@@ -274,10 +284,32 @@ async fn main() {
         throttle_data_dir.join("failure_log.json")
     );
 
-    let kiro_provider = KiroProvider::with_proxy(token_manager.clone(), proxy_config.clone())
-        .with_rpm_tracker(rpm_tracker.clone())
-        .with_throttle_log_store(throttle_log_store.clone())
-        .with_failure_log_store(failure_log_store.clone());
+    // Codex 代理：账号池始终加载（开关只决定是否参与路由），维护任务随进程停机收尾落盘
+    codex::set_enabled(config.codex_enabled);
+    if config.codex_enabled {
+        tracing::info!(
+            "Codex 代理已开启（codexEnabled=true）：Codex 模型请求将路由到 Codex 账号池"
+        );
+    }
+    let codex_service = codex::CodexService::new(
+        throttle_data_dir.join("codex_accounts.json"),
+        proxy_config.as_ref(),
+        config.tls_backend,
+    )
+    .unwrap_or_else(|e| {
+        tracing::error!("加载 Codex 账号失败: {}", e);
+        std::process::exit(1);
+    });
+    let codex_task = codex_service.start_maintenance(shutdown_rx.clone());
+
+    // 用 Arc 共享：Admin「测试连接」探针必须与 /v1 链路复用同一 provider
+    // （并发信号量与端点级 429 桶状态），因此先包装再分别交给两边
+    let kiro_provider = std::sync::Arc::new(
+        KiroProvider::with_proxy(token_manager.clone(), proxy_config.clone())
+            .with_rpm_tracker(rpm_tracker.clone())
+            .with_throttle_log_store(throttle_log_store.clone())
+            .with_failure_log_store(failure_log_store.clone()),
+    );
 
     // 初始化 count_tokens 配置
     token::init_config(token::CountTokensConfig {
@@ -317,6 +349,20 @@ async fn main() {
         // key 曾用过的高位 id，新 key 复用后会继承其用量与累计消费额。
         // 此刻尚未开始服务请求，无并发风险。
         manager.seed_id_counter_at_least(tracker.max_api_key_id());
+
+        // Codex 账号编号同理：存量 Key 绑定里出现过的最大编号也要纳入计数器，
+        // 否则已删除账号的编号会被新账号复用，旧 Key 随之获得新账号的使用权。
+        let max_bound_codex_id = manager
+            .list()
+            .iter()
+            .filter_map(|k| k.bound_codex_ids.as_ref())
+            .flatten()
+            .copied()
+            .max()
+            .unwrap_or(0);
+        codex_service
+            .store
+            .seed_id_counter_at_least(max_bound_codex_id);
 
         tracing::info!("API Key 多用户管理已启用");
         (Some(manager), Some(tracker))
@@ -362,7 +408,8 @@ async fn main() {
         .with_rpm_tracker(rpm_tracker.clone())
         .with_forward_suggestion_mode(config.forward_suggestion_mode)
         .with_forward_suggestion_mode_arc(suggestion_mode.clone())
-        .with_fingerprint_tracker(fingerprint_tracker.clone());
+        .with_fingerprint_tracker(fingerprint_tracker.clone())
+        .with_codex(codex_service.clone());
     let mut cache_maintenance = None;
     let mut breakpoint_cache_handle: Option<Arc<cache::breakpoint::BreakpointCache>> = None;
     if config.prompt_cache_accounting {
@@ -425,7 +472,7 @@ async fn main() {
 
     let anthropic_app = anthropic::create_router_with_provider_and_state(
         anthropic_app_state,
-        Some(kiro_provider),
+        Some(kiro_provider.clone()),
         first_credentials.profile_arn.clone(),
     );
 
@@ -440,14 +487,16 @@ async fn main() {
             geo_update = Some(geo_resolver.clone());
 
             let admin_service = admin::AdminService::new(token_manager.clone())
-                .with_throttle_log_store(throttle_log_store.clone());
+                .with_throttle_log_store(throttle_log_store.clone())
+                .with_provider(kiro_provider.clone());
             let admin_psw_shared = Arc::new(parking_lot::RwLock::new(admin_key.clone()));
             let mut admin_state = admin::AdminState::new(admin_psw_shared, admin_service)
                 .with_shutdown(shutdown_rx.clone())
                 .with_rpm_tracker(rpm_tracker.clone())
                 .with_config_lock(config_lock.clone())
                 .with_config_path(std::path::PathBuf::from(&config_path))
-                .with_geo_resolver(geo_resolver.clone());
+                .with_geo_resolver(geo_resolver.clone())
+                .with_codex(codex_service.clone());
             if let Some(ref manager) = api_key_manager {
                 admin_state = admin_state.with_api_key_manager(manager.clone());
             }
@@ -570,6 +619,10 @@ async fn main() {
         && let Err(e) = task.await
     {
         tracing::error!(error = %e, "断点缓存维护任务异常退出");
+        success = false;
+    }
+    if let Err(e) = codex_task.await {
+        tracing::error!(error = %e, "Codex 维护任务异常退出");
         success = false;
     }
     success &= report_flush(

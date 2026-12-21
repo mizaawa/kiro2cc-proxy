@@ -249,6 +249,21 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbound_cache_simulation: Option<crate::cache::outbound::LegacyOutboundCacheConfig>,
 
+    /// Codex 代理开关：开启后可在账号管理页添加 ChatGPT Codex 账号，
+    /// 并让 Anthropic / OpenAI 三个协议端点把 Codex 模型（gpt-5.5、gpt-5.6-* 等）路由到这些账号。
+    /// 关闭时 Codex 模块不参与任何请求，Admin UI 与现有行为完全不变。默认 false。
+    #[serde(default)]
+    pub codex_enabled: bool,
+
+    /// 隐私脱敏（机密）：请求发往上游前把 API key、私钥、token、密码赋值替换为占位符，
+    /// 响应（含流式与工具参数）中再还原。原值只存内存；开启却无法运行时返回 503。默认 false。
+    #[serde(default)]
+    pub redact_secrets: bool,
+
+    /// 隐私脱敏（个人信息）：邮箱、身份证（校验位）、银行卡（Luhn）。默认 false。
+    #[serde(default)]
+    pub redact_personal: bool,
+
     /// 账号保活间隔（小时）：后台任务（始终开启，无开关）会定期刷新长期闲置的账号，
     /// 让 refreshToken 保持活跃，并把轮换后的新 refreshToken 写回账号文件。
     ///
@@ -396,6 +411,9 @@ impl Default for Config {
             outbound_cache_profiles: None,
             outbound_zero_cache_on_non_stream: false,
             outbound_cache_simulation: None,
+            codex_enabled: false,
+            redact_secrets: false,
+            redact_personal: false,
             credential_keep_alive_hours: default_credential_keep_alive_hours(),
             write_chunking_max_lines: default_write_chunking_max_lines(),
             dump_kiro_body: false,
@@ -564,6 +582,21 @@ impl Config {
         {
             self.show_session_credits = b;
         }
+        if let Ok(v) = env::var("CODEX_ENABLED")
+            && let Ok(b) = v.parse::<bool>()
+        {
+            self.codex_enabled = b;
+        }
+        if let Ok(v) = env::var("REDACT_SECRETS")
+            && let Ok(b) = v.parse::<bool>()
+        {
+            self.redact_secrets = b;
+        }
+        if let Ok(v) = env::var("REDACT_PERSONAL")
+            && let Ok(b) = v.parse::<bool>()
+        {
+            self.redact_personal = b;
+        }
         if let Ok(v) = env::var("CREDENTIAL_KEEP_ALIVE_HOURS")
             && let Ok(n) = v.parse::<u32>()
         {
@@ -700,12 +733,30 @@ mod tests {
     }
 
     #[test]
+    fn test_codex_enabled_defaults_to_false() {
+        assert!(!Config::default().codex_enabled);
+        let config: Config = serde_json::from_str("{}").unwrap();
+        assert!(!config.codex_enabled);
+        let config: Config = serde_json::from_str(r#"{"codexEnabled": true}"#).unwrap();
+        assert!(config.codex_enabled);
+    }
+
+    #[test]
     fn test_show_session_credits_defaults_to_false() {
         assert!(!Config::default().show_session_credits);
         let config: Config = serde_json::from_str("{}").unwrap();
         assert!(!config.show_session_credits);
         let config: Config = serde_json::from_str(r#"{"showSessionCredits": true}"#).unwrap();
         assert!(config.show_session_credits);
+    }
+
+    #[test]
+    fn test_redact_switches_default_to_false() {
+        let config: Config = serde_json::from_str("{}").unwrap();
+        assert!(!config.redact_secrets && !config.redact_personal);
+        let config: Config =
+            serde_json::from_str(r#"{"redactSecrets": true, "redactPersonal": true}"#).unwrap();
+        assert!(config.redact_secrets && config.redact_personal);
     }
 
     #[test]

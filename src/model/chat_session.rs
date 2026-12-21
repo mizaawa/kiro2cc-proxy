@@ -67,6 +67,63 @@ struct SessionHeader {
     messages: Vec<IgnoredAny>,
 }
 
+/// 搜索结果单条命中：会话元数据 + 命中位置说明
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatSessionSearchHit {
+    /// 会话元数据（前端沿用列表项渲染）
+    #[serde(flatten)]
+    pub meta: ChatSessionMeta,
+    /// 命中来源：`title` 或 `content`
+    pub matched: SearchMatchKind,
+    /// 命中片段（标题命中时为空）；前后各截取若干字符
+    pub snippet: String,
+    /// 片段内命中词起始下标（字符数，用于前端高亮；标题命中为 None）
+    pub snippet_start: Option<usize>,
+    /// 片段内命中词长度（字符数，用于前端高亮；标题命中为 None）
+    pub snippet_len: Option<usize>,
+}
+
+/// 命中来源
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchMatchKind {
+    Title,
+    Content,
+}
+
+/// 单个会话最多返回的正文命中条数，避免长会话刷屏
+const SEARCH_HITS_PER_SESSION: usize = 3;
+/// 片段在命中词前后各保留的字符数
+const SEARCH_SNIPPET_PADDING: usize = 40;
+/// 搜索关键词最大长度（字符），超出直接截断，避免超长输入放大扫描成本
+pub const MAX_SEARCH_QUERY_CHARS: usize = 100;
+
+/// 搜索专用的会话投影：只解析 `messages` 的文本字段，附件 base64 等无关字段由 serde 跳过，不建树
+#[derive(Deserialize)]
+struct SearchSession {
+    #[serde(default)]
+    messages: Vec<SearchMessage>,
+}
+
+/// 搜索专用的消息投影：只取两个文本字段；非字符串（旧数据 / 附件数组）按 None 处理
+#[derive(Deserialize, Default)]
+struct SearchMessage {
+    #[serde(default, deserialize_with = "string_or_none")]
+    content: Option<String>,
+    #[serde(default, deserialize_with = "string_or_none")]
+    reasoning: Option<String>,
+}
+
+/// 只接受 JSON 字符串，其余类型（数组 / 对象 / null）一律视为无文本，不让单条坏数据毁掉整个会话
+fn string_or_none<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(value.as_str().map(str::to_owned))
+}
+
 #[derive(Debug)]
 pub enum ChatSessionError {
     NotFound,
@@ -201,6 +258,53 @@ impl ChatSessionStore {
                 .then_with(|| a.id.cmp(&b.id))
         });
         items
+    }
+
+    /// 按标题与消息正文搜索（大小写不敏感）
+    ///
+    /// 只读磁盘、不写索引：会话正文不在内存里，逐个读文件并只解析 `messages` 的
+    /// 文本字段。单个会话最多返回 `SEARCH_HITS_PER_SESSION` 条正文命中；
+    /// 标题命中优先于正文命中，同组内沿用 `list` 的排序（置顶 → 最近更新）。
+    /// 空关键词返回空结果，由调用方决定是否短路。
+    pub fn search(&self, query: &str) -> Vec<ChatSessionSearchHit> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let needle: String = needle.chars().take(MAX_SEARCH_QUERY_CHARS).collect();
+
+        let mut hits: Vec<ChatSessionSearchHit> = Vec::new();
+        for meta in self.list() {
+            if meta.title.to_lowercase().contains(&needle) {
+                hits.push(ChatSessionSearchHit {
+                    matched: SearchMatchKind::Title,
+                    snippet: String::new(),
+                    snippet_start: None,
+                    snippet_len: None,
+                    meta,
+                });
+                continue;
+            }
+            // 读盘失败（文件被外部删除 / 损坏）跳过该会话，不中断整体搜索
+            let Ok(bytes) = fs::read(self.path_of(&meta.id)) else {
+                continue;
+            };
+            let Ok(session) = serde_json::from_slice::<SearchSession>(&bytes) else {
+                continue;
+            };
+            for hit in content_hits(&session.messages, &needle) {
+                hits.push(ChatSessionSearchHit {
+                    meta: meta.clone(),
+                    matched: SearchMatchKind::Content,
+                    snippet: hit.snippet,
+                    snippet_start: Some(hit.start),
+                    snippet_len: Some(hit.len),
+                });
+            }
+        }
+        // 稳定排序：标题命中组整体前移，组内保持 list() 的排序（置顶 → 最近更新）
+        hits.sort_by_key(|hit| hit.matched == SearchMatchKind::Content);
+        hits
     }
 
     pub fn get(&self, id: &str) -> Result<ChatSession, ChatSessionError> {
@@ -364,208 +468,97 @@ fn meta_of(s: &ChatSession) -> ChatSessionMeta {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new() -> Self {
-            let dir =
-                std::env::temp_dir().join(format!("chat-session-test-{}", uuid::Uuid::new_v4()));
-            Self(dir)
+/// 在消息数组里找正文命中，返回 `(片段, 片段内命中起点字符下标, 命中词字符长度)`
+///
+/// 消息结构由前端定义，后端只按约定字段取文本：`content` 为可见正文，
+/// `reasoning` 为思考内容；两者都按字符串处理，非字符串（旧数据 / 附件等）跳过。
+/// 每个会话最多返回 `SEARCH_HITS_PER_SESSION` 条，命中词已小写化后传入。
+///
+/// 同一片段（例如正文与思考内容来自同一段上下文）只返回一次：
+/// 同一会话里重复的片段对用户没有信息量，只会挤占列表空间。
+fn content_hits(messages: &[SearchMessage], needle: &str) -> Vec<ContentHit> {
+    let mut hits: Vec<ContentHit> = Vec::new();
+    for message in messages {
+        for text in [message.content.as_deref(), message.reasoning.as_deref()] {
+            let Some(text) = text else {
+                continue;
+            };
+            if let Some(hit) = snippet_around(text, needle) {
+                if hits.iter().any(|existing| existing.snippet == hit.snippet) {
+                    continue;
+                }
+                hits.push(hit);
+                if hits.len() >= SEARCH_HITS_PER_SESSION {
+                    return hits;
+                }
+            }
         }
     }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn msgs(n: usize) -> Vec<Value> {
-        (0..n)
-            .map(|i| json!({ "id": i.to_string(), "role": "user", "content": "hi" }))
-            .collect()
-    }
-
-    #[test]
-    fn create_get_update_delete_roundtrip() {
-        let tmp = TempDir::new();
-        let store = ChatSessionStore::load(&tmp.0).unwrap();
-
-        let meta = store.create("  你好  ", msgs(2)).unwrap();
-        assert_eq!(meta.title, "你好");
-        assert_eq!(meta.message_count, 2);
-
-        let got = store.get(&meta.id).unwrap();
-        assert_eq!(got.messages.len(), 2);
-
-        let updated = store.update(&meta.id, None, None, msgs(4)).unwrap();
-        assert_eq!(updated.title, "你好", "title 为 None 时应保留原标题");
-        assert_eq!(updated.message_count, 4);
-        assert_eq!(updated.created_at, meta.created_at);
-        assert!(updated.updated_at >= meta.updated_at);
-
-        let renamed = store
-            .update(&meta.id, Some("新标题"), None, msgs(4))
-            .unwrap();
-        assert_eq!(renamed.title, "新标题");
-
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        let title_only = store
-            .update_meta(&meta.id, Some("  仅改标题  "), None)
-            .unwrap();
-        assert_eq!(title_only.title, "仅改标题");
-        assert_eq!(title_only.message_count, 4);
-        assert_eq!(
-            title_only.updated_at, renamed.updated_at,
-            "仅重命名不应刷新 updated_at"
-        );
-        assert_eq!(store.get(&meta.id).unwrap().title, "仅改标题");
-
-        store.delete(&meta.id).unwrap();
-        assert!(matches!(
-            store.get(&meta.id),
-            Err(ChatSessionError::NotFound)
-        ));
-        assert!(matches!(
-            store.delete(&meta.id),
-            Err(ChatSessionError::NotFound)
-        ));
-        assert!(store.list().is_empty());
-    }
-
-    #[test]
-    fn get_after_external_file_removal_is_not_found_and_drops_index_entry() {
-        let tmp = TempDir::new();
-        let store = ChatSessionStore::load(&tmp.0).unwrap();
-        let meta = store.create("a", msgs(1)).unwrap();
-
-        fs::remove_file(tmp.0.join(format!("{}.json", meta.id))).unwrap();
-
-        assert!(matches!(
-            store.get(&meta.id),
-            Err(ChatSessionError::NotFound)
-        ));
-        assert!(store.list().is_empty(), "残留的索引项应被清掉");
-    }
-
-    #[test]
-    fn reload_restores_index_from_disk() {
-        let tmp = TempDir::new();
-        let id = {
-            let store = ChatSessionStore::load(&tmp.0).unwrap();
-            store.create("a", msgs(3)).unwrap().id
-        };
-        let store = ChatSessionStore::load(&tmp.0).unwrap();
-        let list = store.list();
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].id, id);
-        assert_eq!(list[0].message_count, 3);
-    }
-
-    #[test]
-    fn load_skips_corrupt_and_foreign_files() {
-        let tmp = TempDir::new();
-        fs::create_dir_all(&tmp.0).unwrap();
-        let bad = uuid::Uuid::new_v4().hyphenated().to_string();
-        fs::write(tmp.0.join(format!("{}.json", bad)), b"{not json").unwrap();
-        fs::write(tmp.0.join("notes.json"), b"{}").unwrap();
-        fs::write(tmp.0.join("x.tmp.123"), b"junk").unwrap();
-
-        let store = ChatSessionStore::load(&tmp.0).unwrap();
-        assert!(store.list().is_empty());
-    }
-
-    #[test]
-    fn rejects_invalid_ids_and_path_traversal() {
-        let tmp = TempDir::new();
-        let store = ChatSessionStore::load(&tmp.0).unwrap();
-        for id in [
-            "../config",
-            "..%2Fconfig",
-            "",
-            "abc",
-            "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11",
-        ] {
-            assert!(
-                matches!(store.get(id), Err(ChatSessionError::NotFound)),
-                "{id}"
-            );
-            assert!(
-                matches!(store.delete(id), Err(ChatSessionError::NotFound)),
-                "{id}"
-            );
-            assert!(
-                matches!(
-                    store.update(id, None, None, vec![]),
-                    Err(ChatSessionError::NotFound)
-                ),
-                "{id}"
-            );
-            assert!(
-                matches!(
-                    store.update_meta(id, Some("x"), Some(true)),
-                    Err(ChatSessionError::NotFound)
-                ),
-                "{id}"
-            );
-        }
-    }
-
-    #[test]
-    fn rejects_bad_messages() {
-        let tmp = TempDir::new();
-        let store = ChatSessionStore::load(&tmp.0).unwrap();
-        assert!(matches!(
-            store.create("t", vec![json!("not an object")]),
-            Err(ChatSessionError::Invalid(_))
-        ));
-        assert!(matches!(
-            store.create("t", msgs(MAX_MESSAGES + 1)),
-            Err(ChatSessionError::Invalid(_))
-        ));
-    }
-
-    #[test]
-    fn title_is_truncated_by_chars() {
-        let tmp = TempDir::new();
-        let store = ChatSessionStore::load(&tmp.0).unwrap();
-        let long = "你".repeat(MAX_TITLE_CHARS + 50);
-        let meta = store.create(&long, vec![]).unwrap();
-        assert_eq!(meta.title.chars().count(), MAX_TITLE_CHARS);
-    }
-
-    #[test]
-    fn list_is_sorted_by_updated_desc_and_clear_removes_all() {
-        let tmp = TempDir::new();
-        let store = ChatSessionStore::load(&tmp.0).unwrap();
-        let a = store.create("a", vec![]).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        let b = store.create("b", vec![]).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        store.update(&a.id, None, None, msgs(1)).unwrap();
-
-        let ids: Vec<_> = store.list().into_iter().map(|m| m.id).collect();
-        assert_eq!(ids, vec![a.id.clone(), b.id.clone()]);
-
-        // 置顶 b 后，即使 a 的 updated_at 更新，b 也应排在最前面；且后续对 b 更新消息应保留置顶状态
-        let pinned_b = store.update_meta(&b.id, None, Some(true)).unwrap();
-        assert!(pinned_b.pinned);
-        let ids: Vec<_> = store.list().into_iter().map(|m| m.id).collect();
-        assert_eq!(ids, vec![b.id.clone(), a.id.clone()]);
-
-        let updated_b = store.update(&b.id, None, None, msgs(2)).unwrap();
-        assert!(updated_b.pinned, "更新消息应保留置顶状态");
-
-        let unpinned_b = store.update_meta(&b.id, None, Some(false)).unwrap();
-        assert!(!unpinned_b.pinned);
-
-        assert_eq!(store.clear().unwrap(), 2);
-        assert!(store.list().is_empty());
-        assert!(!store.path_of(&a.id).exists());
-    }
+    hits
 }
+
+/// 单条正文命中：片段与片段内的高亮区间（字符下标）
+struct ContentHit {
+    snippet: String,
+    /// 片段内命中起点
+    start: usize,
+    /// 命中词字符长度
+    len: usize,
+}
+
+/// 截取命中词前后的片段
+fn snippet_around(text: &str, needle: &str) -> Option<ContentHit> {
+    let lower = text.to_lowercase();
+    let byte_pos = lower.find(needle)?;
+    let lower_char_start = lower[..byte_pos].chars().count();
+    let lower_char_len = needle.chars().count();
+    // 小写化可能让一个字符膨胀成多个（İ → i + 组合点）：在原文上反查命中区间，
+    // 不能直接用小写串的字符下标去切原串
+    let (char_start, char_end) = map_lower_span_to_source(text, lower_char_start, lower_char_len)?;
+    let chars: Vec<char> = text.chars().collect();
+    let start = char_start.saturating_sub(SEARCH_SNIPPET_PADDING);
+    let end = (char_end + SEARCH_SNIPPET_PADDING).min(chars.len());
+    let mut snippet: String = chars[start..end].iter().collect();
+    // 片段被截断时补省略号，便于前端展示「…上下文…」
+    if start > 0 {
+        snippet.insert(0, '…');
+    }
+    if end < chars.len() {
+        snippet.push('…');
+    }
+    let highlight_start = char_start - start + usize::from(start > 0);
+    Some(ContentHit {
+        snippet,
+        start: highlight_start,
+        len: char_end - char_start,
+    })
+}
+
+/// 把小写展开串的字符区间 `[lower_start, lower_start + lower_len)` 映射回原文字符区间 `[start, end)`
+///
+/// 按字符逐个累加 `to_lowercase()` 产出的字符数，找到与原串字符区间相交的起止字符。
+/// 因为 `lower_start` / `lower_len` 来自同一个 `text.to_lowercase()`，区间必然有覆盖。
+fn map_lower_span_to_source(
+    text: &str,
+    lower_start: usize,
+    lower_len: usize,
+) -> Option<(usize, usize)> {
+    let lower_end = lower_start + lower_len;
+    let (mut source_start, mut source_end) = (None, None);
+    let mut cursor = 0usize;
+    for (index, ch) in text.chars().enumerate() {
+        let next = cursor + ch.to_lowercase().count();
+        if source_start.is_none() && next > lower_start {
+            source_start = Some(index);
+        }
+        if cursor < lower_end && next >= lower_end {
+            source_end = Some(index + 1);
+        }
+        cursor = next;
+    }
+    let (start, end) = (source_start?, source_end?);
+    (start < end).then_some((start, end))
+}
+
+#[cfg(test)]
+mod tests;

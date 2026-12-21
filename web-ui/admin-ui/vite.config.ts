@@ -41,6 +41,10 @@ export default defineConfig({
           if (id.includes('/node_modules/highlight.js/') || id.includes('/playground/highlight.ts')) {
             return 'app-highlight'
           }
+          // pele 渲染入口同理：单独成块，图表解析器留给 Rollup 按 pele/lazy 的动态 import 自然拆分
+          if (id.includes('/playground/mermaid-render.ts')) {
+            return 'app-mermaid'
+          }
           if (id.includes('/src/components/playground/')) {
             return 'app-playground'
           }

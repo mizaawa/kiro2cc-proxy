@@ -11,6 +11,8 @@ import { ApiKeyPanelFoot } from '@/components/api-key-panel-foot'
 import { Button } from '@/components/ui/button'
 import { useQueryClient } from '@tanstack/react-query'
 import { useApiKeys, useCreateApiKey, useUpdateApiKey, useDeleteApiKey, useAllUsage, useResetKeyUsage, useRpm, useCredentials, useCredentialBalances, useDailyUsage, useCacheProfiles } from '@/hooks/use-credentials'
+import { useCodexAccounts, useCodexEnabled } from '@/hooks/use-codex'
+import { codexLabel } from '@/lib/codex'
 import { CreateKeyDialog } from '@/components/api-keys/create-key-dialog'
 import { EditKeyDialog } from '@/components/api-keys/edit-key-dialog'
 import { PurgeDialog } from '@/components/api-keys/purge-dialog'
@@ -50,6 +52,7 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
   const [newBoundCredentialIds, setNewBoundCredentialIds] = useState<number[]>([])
   /** 缓存策略：null = 透传（新建默认） */
   const [newCacheProfileId, setNewCacheProfileId] = useState<string | null>(null)
+  const [newBoundCodexIds, setNewBoundCodexIds] = useState<number[]>([])
   const [editName, setEditName] = useState('')
   const [editMode, setEditMode] = useState<'date' | 'quota'>('date')
   const [editDuration, setEditDuration] = useState<number | null | ''>(1)
@@ -59,6 +62,7 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
   const [editDurationUnit, setEditDurationUnit] = useState<'days' | 'hours'>('days')
   const [editBoundCredentialIds, setEditBoundCredentialIds] = useState<number[]>([])
   const [editCacheProfileId, setEditCacheProfileId] = useState<string | null>(null)
+  const [editBoundCodexIds, setEditBoundCodexIds] = useState<number[]>([])
   const [editSpendingLimitInput, setEditSpendingLimitInput] = useState('100')
   const [editLimitUnit, setEditLimitUnit] = useState<'usd' | 'credits'>('usd')
   const [editUnlimited, setEditUnlimited] = useState(false)
@@ -93,6 +97,10 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
 
   const { data: credentials } = useCredentials()
   const { data: cacheProfiles } = useCacheProfiles()
+  const { data: codexEnabledData } = useCodexEnabled()
+  const codexOn = codexEnabledData?.enabled === true
+  const { data: codexData } = useCodexAccounts(codexOn)
+  const codexMap = new Map((codexData?.accounts ?? []).map((a) => [a.id, a]))
   const { data: apiKeys, isLoading, refetch: refetchKeys } = useApiKeys()
   const { data: usageData, isError: usageError, dataUpdatedAt, refetch: refetchUsage } = useAllUsage()
   const { data: rpmData } = useRpm()
@@ -210,6 +218,7 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
     setNewUnlimited(true)
     setNewBoundCredentialIds([])
     setNewCacheProfileId(null)
+    setNewBoundCodexIds([])
     setCreateCredDropdownOpen(false)
     setCredSearchQuery('')
     setCreateDialogOpen(true)
@@ -233,6 +242,7 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
           : { spendingLimit: newUnlimited ? null : parsedQuota, limitUnit: newLimitUnit }),
         boundCredentialIds: newBoundCredentialIds.length > 0 ? newBoundCredentialIds : null,
         cacheProfileId: newCacheProfileId,
+        boundCodexIds: newBoundCodexIds.length > 0 ? newBoundCodexIds : null,
       },
       {
         onSuccess: () => {
@@ -249,6 +259,7 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
           setNewUnlimited(true)
           setNewBoundCredentialIds([])
           setNewCacheProfileId(null)
+          setNewBoundCodexIds([])
         },
         onError: (err) => toast.error(t('apiKeys.toastCreateFailed', { message: extractErrorMessage(err) })),
       }
@@ -290,6 +301,7 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
     const profileGone = currentProfile != null && !!cacheProfiles && !cacheProfiles.some((p) => p.id === currentProfile)
     const nextProfile = profileGone && editCacheProfileId === currentProfile ? null : editCacheProfileId
     if (nextProfile !== currentProfile) data.cacheProfileId = nextProfile
+    if (codexOn) data.boundCodexIds = editBoundCodexIds.length > 0 ? editBoundCodexIds : null
     updateKey(
       { id: editingKey.id, data },
       {
@@ -345,6 +357,7 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
     }
     setEditBoundCredentialIds(key.boundCredentialIds ?? [])
     setEditCacheProfileId(key.cacheProfileId ?? null)
+    setEditBoundCodexIds(key.boundCodexIds ?? [])
   }
 
   const resetEditExpiry = () => {
@@ -585,8 +598,8 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
     return Math.max(1, Math.ceil(left / 86_400_000))
   }
 
-  const boundOf = (key: ApiKeyItem) =>
-    (key.boundCredentialIds ?? []).map((id) => {
+  const boundOf = (key: ApiKeyItem) => [
+    ...(key.boundCredentialIds ?? []).map((id) => {
       const bal = credentialBalanceMap.get(id)
       return {
         label: credentialMap.get(id)?.email ?? `#${id}`,
@@ -598,7 +611,12 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
             })
           : null,
       }
-    })
+    }),
+    ...(codexOn ? (key.boundCodexIds ?? []) : []).map((id) => {
+      const account = codexMap.get(id)
+      return { label: `Codex · ${account ? codexLabel(account) : `#${id}`}`, balance: null }
+    }),
+  ]
 
   return (
     // 桌面端转为列向 flex 并锁定视口高度：ApiKeyTable 的 flex-1 依赖父级为 flex 容器，
@@ -833,6 +851,8 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
         cacheProfiles={cacheProfiles}
         newCacheProfileId={newCacheProfileId}
         setNewCacheProfileId={setNewCacheProfileId}
+        newBoundCodexIds={newBoundCodexIds}
+        setNewBoundCodexIds={setNewBoundCodexIds}
         credentials={credentials?.credentials}
         credentialBalanceMap={credentialBalanceMap}
         createCredDropdownRef={createCredDropdownRef}
@@ -872,6 +892,8 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
         cacheProfiles={cacheProfiles}
         editCacheProfileId={editCacheProfileId}
         setEditCacheProfileId={setEditCacheProfileId}
+        editBoundCodexIds={editBoundCodexIds}
+        setEditBoundCodexIds={setEditBoundCodexIds}
         editSpendingLimitInput={editSpendingLimitInput}
         setEditSpendingLimitInput={setEditSpendingLimitInput}
         editLimitUnit={editLimitUnit}

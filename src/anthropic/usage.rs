@@ -53,7 +53,7 @@ pub(super) fn displayed_cache(cache: PromptCacheUsage, model: &str) -> PromptCac
 }
 
 /// The same scaled split is written to the response and the optional diagnostics snapshot.
-pub(super) fn encode_displayed(u: PromptCacheUsage, output: i32) -> Value {
+pub(crate) fn encode_displayed(u: PromptCacheUsage, output: i32) -> Value {
     json!({
         "input_tokens": u.input_tokens,
         "output_tokens": output,

@@ -2,7 +2,7 @@
 use chrono::FixedOffset;
 use serde::Serialize;
 
-use super::aggregate::{DailyKey, DayTotals, cst_date_of};
+use super::aggregate::{DailyKey, DayTotals, canonical_model_name, cst_date_of};
 use super::pagination::{UsageRecordItem, UsageRecordsPage};
 use super::{ModelUsage, UsageRecord, UsageTracker, get_k_ref};
 
@@ -17,11 +17,13 @@ const MAX_RANGE_TOTAL: usize = 10_000;
 pub struct UsageFilter {
     pub api_key_id: Option<u32>,
     pub credential_id: Option<u64>,
+    pub codex: Option<super::CodexIdentity>,
 }
 
 impl UsageFilter {
     pub(crate) fn matches_daily_key(&self, k: &DailyKey) -> bool {
         self.api_key_id.is_none_or(|id| k.api_key_id == id)
+            && self.codex.is_none_or(|id| k.codex == Some(id))
             && self
                 .credential_id
                 .is_none_or(|cid| k.credential_id == Some(cid))
@@ -29,6 +31,9 @@ impl UsageFilter {
 
     pub(crate) fn matches_record(&self, r: &UsageRecord) -> bool {
         self.api_key_id.is_none_or(|id| r.api_key_id == id)
+            && self
+                .codex
+                .is_none_or(|id| r.codex.map(|c| c.account) == Some(id))
             && self
                 .credential_id
                 .is_none_or(|cid| r.credential_id == Some(cid))
@@ -304,7 +309,9 @@ impl UsageTracker {
             if range.is_some_and(|(from, to)| k.date.as_str() < from || k.date.as_str() > to) {
                 continue;
             }
-            map.entry(k.model.clone()).or_default().merge(t);
+            map.entry(canonical_model_name(&k.model))
+                .or_default()
+                .merge(t);
         }
         let mut result: Vec<ModelUsage> = map
             .into_iter()
@@ -520,7 +527,11 @@ impl UsageTracker {
                 let credits_saved = r
                     .credits_used
                     .map(|cu| r.estimated_cost * get_k_ref(&r.model) - cu);
+                let is_codex = r.codex.is_some();
                 UsageRecordItem {
+                    api_key_id: r.api_key_id,
+                    api_key_name: None,
+                    api_key_masked: None,
                     model: r.model,
                     input_tokens: r.input_tokens,
                     output_tokens: r.output_tokens,
@@ -532,7 +543,7 @@ impl UsageTracker {
                     cache_creation_input_tokens: r.cache_creation_input_tokens,
                     created_at: r.created_at,
                     credential_id: r.credential_id,
-                    credential_label,
+                    credential_label: r.codex_account_label.or(credential_label),
                     client_ip: r.client_ip,
                     effort: r.effort,
                     first_token_ms: r.first_token_ms,
@@ -543,6 +554,8 @@ impl UsageTracker {
                     outcome: r.outcome,
                     error_message: r.error_message,
                     protocol: r.protocol,
+                    pricing: None,
+                    is_codex,
                 }
             })
             .collect();

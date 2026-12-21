@@ -1,20 +1,27 @@
 // Copyright (c) 2026 Harllan He. Licensed under MIT.
 //! Admin 凭据管理端点：凭据列表/启停/优先级调整/重置启用/余额查询等 REST 处理函数。
 
+use std::convert::Infallible;
+
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderValue, StatusCode, header},
-    response::{IntoResponse, Response},
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
 };
+use futures::stream::{self, StreamExt};
 
 use super::{
     middleware::AdminState,
     types::{
         AddCredentialRequest, AdminErrorResponse, SetDisabledRequest, SetLoadBalancingModeRequest,
-        SetPriorityRequest, SuccessResponse, UpdateCredentialRequest,
+        SetPriorityRequest, SuccessResponse, TestConnectionEvent, UpdateCredentialRequest,
     },
 };
+use crate::kiro::provider::ProbeOutcome;
 
 /// GET /api/admin/credentials
 /// 获取所有账号状态
@@ -82,6 +89,113 @@ pub async fn get_credential_balance(
         Ok(response) => Json(response).into_response(),
         Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
     }
+}
+
+/// 测试连接未指定模型时的默认模型（与 OpenAI 层默认 GPT 模型无关，这里用 Claude 主力档）
+const DEFAULT_TEST_CONNECTION_MODEL: &str = "claude-sonnet-4.5";
+
+/// 把事件负载序列化成 SSE `Event`
+fn sse_event(name: &str, payload: &TestConnectionEvent) -> Event {
+    // 结构体只含 Option 字段，序列化不会失败；失败时退化为空对象并留痕，避免中断流
+    let data = serde_json::to_string(payload).unwrap_or_else(|e| {
+        tracing::error!(error = %e, "test-connection 事件序列化失败");
+        "{}".to_string()
+    });
+    Event::default().event(name).data(data)
+}
+
+/// 探针启动前失败（模型无法映射 / provider 未接线）的 SSE 响应
+fn error_response(message: String) -> Response {
+    let event = TestConnectionEvent {
+        text: Some(message),
+        ..Default::default()
+    };
+    let stream = stream::once(async move { Ok::<_, Infallible>(sse_event("error", &event)) });
+    Sse::new(stream).into_response()
+}
+
+/// GET /api/admin/credentials/:id/test-connection?model=...
+///
+/// SSE 事件顺序：`start`（回显实际模型）→ `delta`（增量文本，可多次）→
+/// `usage`（credits，可多次）→ `done`；任何失败以 `error` 收尾。
+///
+/// 探针只发往被点账号，不写用量、不累加失败次数、不改账号健康状态。
+pub async fn test_connection(
+    State(state): State<AdminState>,
+    Path(id): Path<u64>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let model = params
+        .get("model")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_TEST_CONNECTION_MODEL.to_string());
+
+    let (kiro_model, body) = match state.service.build_test_connection_body(&model) {
+        Ok(value) => value,
+        Err(e) => return error_response(e.to_string()),
+    };
+    let probe = match state.service.probe_connection(id, body) {
+        Ok(probe) => probe,
+        Err(e) => return error_response(e.to_string()),
+    };
+
+    let start_event = TestConnectionEvent {
+        model: Some(kiro_model),
+        ..Default::default()
+    };
+    let head = stream::once(async move { Ok::<_, Infallible>(sse_event("start", &start_event)) });
+
+    let crate::kiro::provider::TestConnectionProbe { receiver, stats } = probe;
+    let body_stream = stream::unfold(receiver, |mut receiver| async move {
+        match receiver.recv().await {
+            Some(ProbeOutcome::Delta(text)) => {
+                let event = TestConnectionEvent {
+                    text: Some(text),
+                    ..Default::default()
+                };
+                Some((Ok::<_, Infallible>(sse_event("delta", &event)), receiver))
+            }
+            Some(ProbeOutcome::Credits(credits)) => {
+                let event = TestConnectionEvent {
+                    credits: Some(credits),
+                    ..Default::default()
+                };
+                Some((Ok::<_, Infallible>(sse_event("usage", &event)), receiver))
+            }
+            Some(ProbeOutcome::Failed(message)) => {
+                let event = TestConnectionEvent {
+                    text: Some(message),
+                    ..Default::default()
+                };
+                Some((Ok::<_, Infallible>(sse_event("error", &event)), receiver))
+            }
+            None => None,
+        }
+    });
+
+    // 通道关闭即后台任务结束：无论成功或失败都补一条 done 携带耗时统计
+    let tail = stream::once(async move {
+        let stats = match stats.await {
+            Ok(stats) => stats,
+            Err(e) => {
+                tracing::warn!(error = %e, "test-connection 探针任务异常结束");
+                Default::default()
+            }
+        };
+        let event = TestConnectionEvent {
+            duration_ms: Some(stats.duration_ms),
+            first_token_ms: stats.first_token_ms,
+            credits: stats.credits,
+            ok: Some(stats.ok),
+            ..Default::default()
+        };
+        Ok::<_, Infallible>(sse_event("done", &event))
+    });
+
+    Sse::new(head.chain(body_stream).chain(tail))
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }
 
 /// POST /api/admin/credentials
@@ -849,6 +963,98 @@ pub fn load_outbound_cache_profiles(
     profiles
 }
 
+/// GET /api/admin/config/redact-secrets
+pub async fn get_redact_secrets() -> impl IntoResponse {
+    Json(super::types::RedactSwitchResponse {
+        enabled: crate::redact::Scope::current().secrets,
+    })
+}
+
+/// PUT /api/admin/config/redact-secrets（热切换并持久化；仅影响之后的新请求）
+pub async fn set_redact_secrets(
+    State(state): State<AdminState>,
+    Json(payload): Json<super::types::SetRedactSwitchRequest>,
+) -> impl IntoResponse {
+    set_redact_switch(
+        state,
+        payload.enabled,
+        "redactSecrets",
+        crate::redact::set_redact_secrets,
+        "密钥脱敏",
+    )
+}
+
+/// GET /api/admin/config/redact-personal
+pub async fn get_redact_personal() -> impl IntoResponse {
+    Json(super::types::RedactSwitchResponse {
+        enabled: crate::redact::Scope::current().personal,
+    })
+}
+
+/// PUT /api/admin/config/redact-personal（热切换并持久化；仅影响之后的新请求）
+pub async fn set_redact_personal(
+    State(state): State<AdminState>,
+    Json(payload): Json<super::types::SetRedactSwitchRequest>,
+) -> impl IntoResponse {
+    set_redact_switch(
+        state,
+        payload.enabled,
+        "redactPersonal",
+        crate::redact::set_redact_personal,
+        "个人信息脱敏",
+    )
+}
+
+/// 两个脱敏开关共用：引擎不可用时拒绝开启（否则开关显示已开启、请求全部 503），
+/// 持久化后热切换
+fn set_redact_switch(
+    state: AdminState,
+    enabled: bool,
+    field: &'static str,
+    apply: fn(bool),
+    label: &'static str,
+) -> axum::response::Response {
+    if enabled && crate::redact::engine().is_none() {
+        let error = super::types::AdminErrorResponse::internal_error("脱敏引擎未初始化，无法开启");
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!(error)),
+        )
+            .into_response();
+    }
+    let _guard = state.persist_lock.lock();
+    if let Some(ref config_path) = state.config_path
+        && let Err(e) = persist_redact_field(config_path, field, enabled)
+    {
+        tracing::error!("持久化{label}开关失败: {}", e);
+        let error = super::types::AdminErrorResponse::internal_error("配置保存失败");
+        return (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!(error)),
+        )
+            .into_response();
+    }
+    apply(enabled);
+
+    let message = if enabled {
+        format!("{label}已开启")
+    } else {
+        format!("{label}已关闭")
+    };
+    Json(SuccessResponse::new(message)).into_response()
+}
+
+/// 将脱敏开关写回 config.json
+fn persist_redact_field(
+    config_path: &std::path::Path,
+    field: &str,
+    enabled: bool,
+) -> anyhow::Result<()> {
+    persist_config_field(config_path, |json| {
+        json[field] = serde_json::Value::Bool(enabled);
+    })
+}
+
 /// GET /api/admin/config/cli-protocol
 /// 获取全局 kiro-cli 请求形态开关
 pub async fn get_cli_protocol(State(state): State<AdminState>) -> impl IntoResponse {
@@ -1126,7 +1332,7 @@ fn persist_client_token_passthrough(
 
 /// config.json 通用读改写：修改字段后经临时文件 + rename 原子替换，
 /// 避免进程在写入中途崩溃产生半截文件。调用方须先持有 `AdminState.persist_lock`。
-fn persist_config_field(
+pub(crate) fn persist_config_field(
     config_path: &std::path::Path,
     mutate: impl FnOnce(&mut serde_json::Value),
 ) -> anyhow::Result<()> {
@@ -1492,7 +1698,7 @@ mod tests {
         let (dir, path) = temp_config(legacy_body);
         let keys = crate::model::api_key::ApiKeyManager::load(dir.join("api_keys.json")).unwrap();
         let plain = keys
-            .create("plain".into(), None, None, None, None, None, None)
+            .create("plain".into(), None, None, None, None, None, None, None)
             .unwrap();
         let config: crate::model::config::Config = serde_json::from_str(legacy_body).unwrap();
 
@@ -1527,6 +1733,7 @@ mod tests {
             None,
             None,
             Some(None),
+            None,
         )
         .unwrap();
         let again = load_outbound_cache_profiles(
@@ -1546,7 +1753,7 @@ mod tests {
             r#"{"outboundCacheSimulation": {"enabled": false, "zeroCacheOnNonStream": true}}"#;
         let (dir, path) = temp_config(body);
         let keys = crate::model::api_key::ApiKeyManager::load(dir.join("api_keys.json")).unwrap();
-        keys.create("k".into(), None, None, None, None, None, None)
+        keys.create("k".into(), None, None, None, None, None, None, None)
             .unwrap();
         let config: crate::model::config::Config = serde_json::from_str(body).unwrap();
         let loaded = load_outbound_cache_profiles(
@@ -1577,6 +1784,30 @@ mod tests {
         let loaded = load_outbound_cache_profiles(&path, Some(vec![a.clone(), dup]), None, None);
         assert_eq!(loaded, vec![a]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_persist_redact_fields_roundtrip() {
+        let dir = temp_config_dir("redact");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(&path, r#"{"host":"127.0.0.1"}"#).unwrap();
+
+        persist_redact_field(&path, "redactSecrets", true).unwrap();
+        persist_redact_field(&path, "redactPersonal", true).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(json["redactSecrets"], serde_json::Value::Bool(true));
+        assert_eq!(json["redactPersonal"], serde_json::Value::Bool(true));
+        assert_eq!(json["host"], "127.0.0.1");
+
+        persist_redact_field(&path, "redactSecrets", false).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(json["redactSecrets"], serde_json::Value::Bool(false));
+        assert_eq!(json["redactPersonal"], serde_json::Value::Bool(true));
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

@@ -37,6 +37,7 @@ import {
   type LimitMode,
   type QuotaUnit,
 } from '@/lib/api-key-form'
+import { CodexKeyAccountSection } from '@/components/api-keys/codex-key-account-section'
 import type { BalanceResponse, CacheProfile, CredentialStatusItem } from '@/types/api'
 
 interface CreateKeyDialogProps {
@@ -62,6 +63,8 @@ interface CreateKeyDialogProps {
   cacheProfiles: CacheProfile[] | undefined
   newCacheProfileId: string | null
   setNewCacheProfileId: (id: string | null) => void
+  newBoundCodexIds: number[]
+  setNewBoundCodexIds: (ids: number[]) => void
   credentials: CredentialStatusItem[] | undefined
   credentialBalanceMap: Map<number, BalanceResponse>
   createCredDropdownRef: React.RefObject<HTMLDivElement>
@@ -97,6 +100,8 @@ export function CreateKeyDialog({
   cacheProfiles,
   newCacheProfileId,
   setNewCacheProfileId,
+  newBoundCodexIds,
+  setNewBoundCodexIds,
   credentials,
   credentialBalanceMap,
   createCredDropdownRef,
@@ -279,6 +284,12 @@ export function CreateKeyDialog({
               onOpenChange={setCreateCredDropdownOpen}
               searchQuery={credSearchQuery}
               onSearchChange={setCredSearchQuery}
+              disabled={isCreating}
+            />
+
+            <CodexKeyAccountSection
+              selected={newBoundCodexIds}
+              onChange={setNewBoundCodexIds}
               disabled={isCreating}
             />
           </div>

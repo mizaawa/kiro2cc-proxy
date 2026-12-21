@@ -48,6 +48,13 @@ pub async fn post_messages_cc(
     headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Some(svc) = crate::codex::route(&state, &body) {
+        let caller = crate::codex::Caller::new(state, svc, identity.map(|e| e.0), &headers, &addr);
+        return crate::codex::handlers::messages(caller, &headers, &body).await;
+    }
+    if identity.as_ref().is_some_and(|ext| ext.0.codex_only()) {
+        return crate::anthropic::middleware::codex_only_key_rejection();
+    }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(CC_STREAM_DEADLINE_SECS);
     let mut payload = match parse_messages_request(&body) {
         Ok(p) => p,
@@ -92,6 +99,10 @@ pub async fn post_messages_cc(
     if let Err(e) = super::helpers::apply_preset(&mut payload.system, &mut payload.messages) {
         return e.into_response();
     }
+    let redact_scope = match super::helpers::apply_redaction(&mut payload) {
+        Ok(scope) => scope,
+        Err(resp) => return *resp,
+    };
     log_small_request_fingerprint(&payload, &headers);
 
     // 检查 KiroProvider 是否可用
@@ -324,6 +335,7 @@ pub async fn post_messages_cc(
             conversation_id,
             credits_footer,
             ApiProtocol::Anthropic,
+            redact_scope,
         )
         .await
     } else {
@@ -352,6 +364,7 @@ pub async fn post_messages_cc(
             cache_accounting,
             conversation_id,
             ApiProtocol::Anthropic,
+            redact_scope,
         )
         .await
     }

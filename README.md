@@ -759,6 +759,9 @@ Kiro 上游的 4 个接入端点（`ide` / `runtime` / `codewhisperer` / `amazon
 | `showSessionCredits` | 否 | `false` | 会话 credits 汇总行（所有客户端，含 Codex CLI 等 OpenAI 兼容调用）：`true` 时，每次对话真正结束（`end_turn`，工具调用中间步骤不显示）会在回复末尾追加一行 `▸ Credits: turn 0.86 • session 8.73 \| Time: 12s`，格式对齐 Kiro CLI。`turn` 为本轮（从你最近一次发送消息起，到 Claude Code 显示 `✻ Brewed for Ns` 为止，含工具往返、子代理请求、Stop hook 拦截后继续的部分）的 credits 之和；Stop hook 拦截收尾时，前一次回复末尾的汇总行只含当时已发生的部分，最后一行才是整轮总和，`session` 为当前会话自开启以来的累计，`Time` 为本轮耗时。上游 `meteringEvent` 只返回单次请求的用量、不带累计值，所以累计由代理逐请求累加，重启服务后清零。Claude Code 终端入口 `cli` 为变暗灰色，其他入口与非 Claude Code 客户端为无转义的 Markdown 斜体。该行回传上游前自动剥离，不进入上游上下文、不计入 `output_tokens`；Claude Code 不带工具定义的辅助请求（标题生成、压缩等）不追加；带 `json_schema` 的结构化输出请求对所有客户端都不追加；其他客户端的流式请求即使不带工具也会追加（其流式的标题生成等辅助请求也会带上该行）；暂不支持非流式请求。可用环境变量 `SHOW_SESSION_CREDITS` 覆盖 |
 | `outboundZeroCacheOnNonStream` | 否 | `false` | 缓存模拟 → 全局配置 → 同步请求不计缓存（所有 API Key）。开启后，非流式请求在查找 Key 策略之前直接上报普通输入、缓存读写 0，包括未绑定或透传的 Key；SSE 和计费不变。关闭后恢复原策略。 |
 | `outboundCacheProfiles` | 否 | 无（空列表） | 出站缓存配置列表（Admin「缓存模拟」页维护）。每项 `{"id", "name", "simulateCache", "zeroCacheOnNonStream", "inflationPercent", "rules": [{"readPercent", "writePercent", "inflationPercent", "weight"}]}`，名称（不区分大小写）与缓存结构都不能重复，最多 50 份。API Key 的 `cacheProfileId` 指向其中一份时，该 Key 在 `/v1/messages`、`/cc/v1/messages`、`/v1/chat/completions`、`/v1/responses` 上对客户端上报的缓存拆分按配置改写；未选择或配置已删除时透传。每个请求按 `weight` 抽中一条 `rules`：可分配缓存 = min(总输入, 原始缓存（cache_read + cache_creation）× `inflationPercent`%)（条目未填时用配置的值，100 = 不膨胀）；缓存读取 = 可分配缓存 × `readPercent`%；缓存写入 = (可分配缓存 − 读取) × `writePercent`%，全部按 1 小时 TTL 上报。`readPercent` / `writePercent` 可填 `90` 或 `50-90`（每个请求在范围内随机取整数，最大 100）。`zeroCacheOnNonStream=true` 时，选用该配置的 Key 的非流式请求对外缓存读写均为 0，SSE 仍按规则改写。原始缓存为 0 时不虚构读写。3.6.13 及更早的全局 `outboundCacheSimulation` 在首次启动时迁移为「默认配置」（迁移前备份为 `config.json.pre-cache-profiles.bak`）：原主开关或同步零缓存任一开启时，未绑定的存量 Key 自动选用该配置；旧版仅开启同步零缓存时 SSE 仍透传。两个开关均关闭或升级后新建的 Key 默认透传 |
+| `codexEnabled` | 否 | `false` | Codex 代理开关：`true` 时账号管理页多出 Codex 标签，可用 OAuth / Refresh Token / Access Token 添加 ChatGPT Codex 账号（保存于配置目录 `codex_accounts.json`）。此后 `/v1/messages`、`/cc/v1/messages`、`/v1/chat/completions`、`/v1/responses` 收到 Codex 模型名（`gpt-5.5`、`gpt-5.6-sol/terra/luna`、`gpt-6*`、`gpt-6.2-astra/sol`、`gpt-5.3-codex-spark`、`codex-auto-review`、`gpt-reserve`）且存在未禁用的 Codex 账号时，直接走 Codex 账号池（失败自动换号、429 冷却、令牌自动刷新）；与 Kiro 同名的模型此时优先走 Codex，其余模型照旧走 Kiro。`false` 时 Admin UI 与全部请求行为与未引入该功能时一致。设置页可热切换。可用环境变量 `CODEX_ENABLED` 覆盖。直连请求也遵循 API Key 的缓存策略与全局同步零缓存开关，账号统计和计费使用原始用量。 |
+| `redactSecrets` | 否 | `false` | 密钥脱敏（所有客户端）：`true` 时请求发往上游前，把私钥、API Key、Token（JWT / Bearer）、密码赋值与 URL 内嵌凭据替换为确定性占位符 `{{KIND_xxxxxxxx}}`，响应（含流式文本、thinking、工具调用参数）自动还原。同一原文始终得到同一占位符，不影响 prompt cache；原文只保存在内存，占位符密钥落在配置目录 `redact.key`。引擎不可用时返回 503，绝不原样转发。仅处理 `system` 与 `messages`，WebSearch 桥接路径不还原。Codex 模型（`codexEnabled` 直连路径）尚不支持脱敏：任一脱敏开关开启时，Codex 模型请求直接返回 503 且不转发 |
+| `redactPersonal` | 否 | `false` | 个人信息脱敏：机制同上，覆盖邮箱、身份证号（校验位通过）、银行卡号（Luhn 通过）。两个开关均可通过环境变量 `REDACT_SECRETS` / `REDACT_PERSONAL` 覆盖 |
 | `credentialKeepAliveHours` | 否 | `72` | 账号保活间隔（小时）。账号保活**始终开启、没有开关**：后台定期刷新长期闲置的账号（含被禁用、备用优先级的账号），让 refreshToken 保持活跃，并把轮换后的新 refreshToken 写回账号文件。账号距上次刷新超过该时间才会被保活，低于 24 按 24 处理；账号之间随机错开 30~120 秒、每小时最多处理 5 个，失败不重试，已被服务端撤销的账号会跳过。**只能缓解因闲置导致的过期，无法延长服务端的绝对会话时限（如 IAM Identity Center 的 90 天）。** 可用环境变量 `CREDENTIAL_KEEP_ALIVE_HOURS` 覆盖 |
 | `debugLogs` | 否 | `false` | DEBUG 日志开关：`true` 时控制台、日志文件（`logFile`）与 Admin「查看日志」页三处同步输出 DEBUG 级别事件，可在 Admin 设置页热切换（无需重启）并写回 config.json；关闭后停止捕获新的 DEBUG，已捕获的记录保留。注意该开关返回/保存的是开关状态而非实际生效档位：设置 `RUST_LOG` 环境变量时，其指令仍优先（开关仅在 `RUST_LOG` 基础上追加全局 `debug` 指令，target 定向指令不受影响）。日志量会显著增加，排障后建议关闭。可用环境变量 `DEBUG_LOGS` 覆盖 |
 
@@ -795,6 +798,8 @@ Kiro 上游的 4 个接入端点（`ide` / `runtime` / `codewhisperer` / `amazon
 | 思考结束后折叠 | `thinkingCollapse` | 立即热生效，仅影响之后的新请求 |
 | 会话 Credits 汇总行 | `showSessionCredits` | 立即热生效，仅影响之后的新请求 |
 | 缓存模拟（出站） | `outboundCacheProfiles`、API Key `cacheProfileId` | 保存配置或修改 Key 的缓存策略后立即热生效，仅影响之后的新请求；删除配置时选用它的 Key 改为透传 |
+| Codex 代理 | `codexEnabled` | 立即热生效，仅影响之后的新请求 |
+| 密钥脱敏 / 个人信息脱敏 | `redactSecrets` / `redactPersonal` | 立即热生效，仅影响之后的新请求 |
 | DEBUG 日志 | `debugLogs` | 立即热生效，控制台 / 日志文件 / 日志页三处一致 |
 | 分块写入行数上限 | `writeChunkingMaxLines` | 立即热生效，仅影响之后的新请求，`0` 表示不追加约束 |
 | 监听端口 | `port` | 重启服务后生效，范围为 `1–65535` |
@@ -1111,6 +1116,8 @@ Authorization: Bearer your-api-key
 | `/api/admin/credentials` | POST | 添加账号 |
 | `/api/admin/credentials/:id` | DELETE | 删除账号 |
 | `/api/admin/credentials/:id/balance` | GET | 查询余额 |
+| `/api/admin/credentials/:id/test-connection` | GET | 测试单个账号连通性（SSE 流式返回；`?model=` 可指定模型） |
+| `/api/admin/credentials/:id/usage/stats` | GET | 查询单个账号的用量详情统计（`?days=` 缺省 30，`0` 表示全部） |
 
 ---
 

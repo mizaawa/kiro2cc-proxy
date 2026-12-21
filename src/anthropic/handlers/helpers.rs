@@ -12,6 +12,26 @@ use axum::{
     response::{IntoResponse, Json},
 };
 
+/// 隐私脱敏：开启时对请求体就地脱敏；成功返回本次生效的 Scope 快照（供响应还原透传），
+/// 引擎不可用返回 503，绝不按原样转发
+pub(crate) fn apply_redaction(
+    payload: &mut MessagesRequest,
+) -> Result<crate::redact::Scope, Box<axum::response::Response>> {
+    crate::redact::mask_request(payload).map_err(|_| {
+        tracing::error!("隐私脱敏已开启但引擎不可用，拒绝转发请求");
+        Box::new(
+            (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                Json(crate::anthropic::types::ErrorResponse::new(
+                    "service_unavailable",
+                    "Privacy redaction is enabled but unavailable; request was not forwarded",
+                )),
+            )
+                .into_response(),
+        )
+    })
+}
+
 /// 去除 JSON 响应中模型可能添加的 Markdown 代码围栏
 ///
 /// 当请求 JSON schema 结构化输出时，部分模型仍会将结果包裹在 ```json...``` 中。
@@ -326,18 +346,31 @@ pub(crate) fn is_suggestion_mode_request(payload: &MessagesRequest) -> bool {
         .messages
         .last()
         .filter(|m| m.role == "user")
-        .is_some_and(|m| match &m.content {
-            serde_json::Value::String(s) => s.starts_with("[SUGGESTION MODE"),
-            // 标记固定位于消息首部：仅检查首块，避免首块为普通文本、
-            // 后续块恰好以标记开头时误吞整条正常消息
-            serde_json::Value::Array(blocks) => blocks.first().is_some_and(|b| {
-                b.get("type").and_then(|v| v.as_str()) == Some("text")
-                    && b.get("text")
-                        .and_then(|t| t.as_str())
-                        .is_some_and(|t| t.starts_with("[SUGGESTION MODE"))
-            }),
-            _ => false,
-        })
+        .is_some_and(|m| is_suggestion_content(&m.content))
+}
+
+/// 与 [`is_suggestion_mode_request`] 同一判据，直接作用于原始请求 JSON（Codex 直连路径用）
+pub(crate) fn is_suggestion_mode_json(req: &serde_json::Value) -> bool {
+    req["messages"]
+        .as_array()
+        .and_then(|m| m.last())
+        .filter(|m| m["role"] == "user")
+        .is_some_and(|m| is_suggestion_content(&m["content"]))
+}
+
+fn is_suggestion_content(content: &serde_json::Value) -> bool {
+    match content {
+        serde_json::Value::String(s) => s.starts_with("[SUGGESTION MODE"),
+        // 标记固定位于消息首部：仅检查首块，避免首块为普通文本、
+        // 后续块恰好以标记开头时误吞整条正常消息
+        serde_json::Value::Array(blocks) => blocks.first().is_some_and(|b| {
+            b.get("type").and_then(|v| v.as_str()) == Some("text")
+                && b.get("text")
+                    .and_then(|t| t.as_str())
+                    .is_some_and(|t| t.starts_with("[SUGGESTION MODE"))
+        }),
+        _ => false,
+    }
 }
 
 /// 取文本前 `max_chars` 个字符作预览：控制字符（换行、制表等）替换为空格，
@@ -633,6 +666,18 @@ mod tests {
     fn suggestion_marker_not_at_start_misses() {
         let p = request_with_last_message("user", json!("请问 [SUGGESTION MODE 是什么协议？"));
         assert!(!is_suggestion_mode_request(&p));
+    }
+
+    #[test]
+    fn suggestion_json_matches_typed_detection() {
+        let hit = json!({"messages": [
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": [{"type": "text", "text": "[SUGGESTION MODE: x]"}]}
+        ]});
+        assert!(is_suggestion_mode_json(&hit));
+        let miss = json!({"messages": [{"role": "user", "content": "请问 [SUGGESTION MODE"}]});
+        assert!(!is_suggestion_mode_json(&miss));
+        assert!(!is_suggestion_mode_json(&json!({})));
     }
 
     #[test]

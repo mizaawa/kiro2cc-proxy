@@ -25,6 +25,8 @@ pub(crate) struct DailyKey {
     pub date: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex: Option<super::CodexIdentity>,
     pub model: String,
 }
 
@@ -60,6 +62,8 @@ pub(crate) struct DayTotals {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub reasoning_tokens: u64,
     pub cost: f64,
     /// 真实 credits 优先，缺失按 `estimated_cost * k_ref` 回退
     pub credits: f64,
@@ -79,6 +83,11 @@ impl DayTotals {
     fn add_record(&mut self, r: &UsageRecord) -> QuotaTotals {
         let k_ref = get_k_ref(&r.model);
         self.requests += 1;
+        if r.codex.is_some() {
+            self.reasoning_tokens = self
+                .reasoning_tokens
+                .saturating_add(r.thinking_token_count.unwrap_or(0).max(0) as u64);
+        }
         self.input_tokens = self
             .input_tokens
             .saturating_add(r.input_tokens.max(0) as u64);
@@ -101,6 +110,7 @@ impl DayTotals {
 
     pub fn merge(&mut self, other: &DayTotals) {
         self.requests += other.requests;
+        self.reasoning_tokens = self.reasoning_tokens.saturating_add(other.reasoning_tokens);
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
         self.cache_read_tokens = self
@@ -137,6 +147,20 @@ struct DailyEntryRef<'a> {
 pub(crate) fn cst_date_of(t: &DateTime<Utc>) -> String {
     let cst = FixedOffset::east_opt(8 * 3600).unwrap();
     t.with_timezone(&cst).format("%Y-%m-%d").to_string()
+}
+
+/// 用量统计的模型名归一：与请求路由 `map_model` 同一口径，把客户端别名
+/// （`claude-haiku-4-5` / `claude-haiku-4.5`、`claude-sonnet-4-5-20250929` / `claude-sonnet-4.5`、
+/// `claude-opus-4-6` / `claude-opus-4.6` 等）合并到同一上游 Kiro 模型 ID，
+/// 使同一模型在模型分布 / 按模型分组中只展示一行。未命中内置映射的模型保持原名。
+///
+/// Codex 模型名（`gpt-6.3-astra` 等）不属于 Kiro 路由：`map_model` 会把任何含 `astra` 的名字
+/// 兜底成 `gpt-6.2-astra`，所以精确命中 Codex 模型表时直接保持原名。
+pub(crate) fn canonical_model_name(model: &str) -> String {
+    if crate::codex::models::is_codex_model(model) {
+        return model.trim().to_string();
+    }
+    crate::anthropic::converter::map_model(model).unwrap_or_else(|| model.to_string())
 }
 
 /// 将 CST（UTC+8）闭区间日期 `[from, to]`（`YYYY-MM-DD`）转为精确的 UTC 闭开区间 `[start, end)`，
@@ -178,6 +202,7 @@ impl DailyStore {
             api_key_id: r.api_key_id,
             date: cst_date_of(&r.created_at),
             credential_id: r.credential_id,
+            codex: r.codex.map(|c| c.account),
             model: r.model.clone(),
         };
         let delta = self.map.entry(key).or_default().add_record(r);
@@ -222,6 +247,7 @@ impl DailyStore {
             api_key_id,
             date: String::new(),
             credential_id: None,
+            codex: None,
             model: String::new(),
         };
         self.map

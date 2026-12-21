@@ -17,6 +17,9 @@ mod stream;
 
 pub(crate) use error::map_provider_error_with_context;
 pub use helpers::count_tokens;
+pub(crate) use helpers::{
+    extract_client_ip, extract_user_agent, is_suggestion_mode_json, suggestion_mode_response,
+};
 pub(crate) use models::available_model_to_model;
 pub(crate) use models::build_model_list;
 pub use models::get_model;

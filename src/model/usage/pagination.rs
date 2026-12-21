@@ -51,7 +51,11 @@ impl UsageTracker {
                 let credits_saved = r
                     .credits_used
                     .map(|cu| r.estimated_cost * get_k_ref(&r.model) - cu);
+                let is_codex = r.codex.is_some();
                 UsageRecordItem {
+                    api_key_id: r.api_key_id,
+                    api_key_name: None,
+                    api_key_masked: None,
                     model: r.model,
                     input_tokens: r.input_tokens,
                     output_tokens: r.output_tokens,
@@ -63,7 +67,7 @@ impl UsageTracker {
                     cache_creation_input_tokens: r.cache_creation_input_tokens,
                     created_at: r.created_at,
                     credential_id: r.credential_id,
-                    credential_label,
+                    credential_label: r.codex_account_label.or(credential_label),
                     client_ip: r.client_ip,
                     effort: r.effort,
                     first_token_ms: r.first_token_ms,
@@ -74,6 +78,8 @@ impl UsageTracker {
                     outcome: r.outcome,
                     error_message: r.error_message,
                     protocol: r.protocol,
+                    pricing: None,
+                    is_codex,
                 }
             })
             .collect();
@@ -99,10 +105,26 @@ pub struct UsageRecordsPage {
     pub total_pages: usize,
 }
 
+/// 模型公开定价快照（美元 / 百万 tokens），仅管理端补齐供详情弹窗费用拆分
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageRecordPricing {
+    pub input: f64,
+    pub cache_read: f64,
+    pub output: f64,
+}
+
 /// 对外暴露的单条记录
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageRecordItem {
+    /// API Key ID（0 表示主密钥）
+    pub api_key_id: u32,
+    /// API Key 名称与脱敏串（仅管理端补齐）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key_masked: Option<String>,
     pub model: String,
     pub input_tokens: i32,
     pub output_tokens: i32,
@@ -159,6 +181,12 @@ pub struct UsageRecordItem {
     /// 入口协议：`anthropic` / `openai`（None 表示旧数据）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protocol: Option<String>,
+    /// 模型公开定价（仅管理端补齐，未收录模型为 None）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pricing: Option<UsageRecordPricing>,
+    /// 是否由 Codex 账号池处理：这类记录没有 Kiro credits，前端不展示 credits
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_codex: bool,
 }
 
 impl UsageTracker {
@@ -205,7 +233,11 @@ impl UsageTracker {
                 let credits_saved = r
                     .credits_used
                     .map(|cu| r.estimated_cost * get_k_ref(&r.model) - cu);
+                let is_codex = r.codex.is_some();
                 UsageRecordItem {
+                    api_key_id: r.api_key_id,
+                    api_key_name: None,
+                    api_key_masked: None,
                     model: r.model,
                     input_tokens: r.input_tokens,
                     output_tokens: r.output_tokens,
@@ -228,6 +260,8 @@ impl UsageTracker {
                     outcome: r.outcome,
                     error_message: r.error_message,
                     protocol: r.protocol,
+                    pricing: None,
+                    is_codex,
                 }
             })
             .collect();

@@ -102,6 +102,7 @@ mod tests {
                 id: 7,
                 bound_credential_ids: None,
                 cache_profile_id: None,
+                bound_codex_ids: None,
             });
             let addr = "127.0.0.1:12345".parse().unwrap();
             let body = bytes::Bytes::from(
@@ -202,7 +203,8 @@ mod tests {
             false,
         )
         .unwrap();
-        let state = AppState::new().with_kiro_provider(KiroProvider::new(Arc::new(manager)));
+        let state =
+            AppState::new().with_kiro_provider_arc(Arc::new(KiroProvider::new(Arc::new(manager))));
         for messages in [
             json!([
                 {"role": "user", "content": "task"},
@@ -450,6 +452,10 @@ mod tests {
             None,
             None,
             ApiProtocol::Anthropic,
+            crate::redact::Scope {
+                secrets: false,
+                personal: false,
+            },
         ));
         assert!(futures::poll!(&mut request).is_pending());
 

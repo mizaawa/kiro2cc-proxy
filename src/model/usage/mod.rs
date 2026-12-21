@@ -28,6 +28,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use aggregate::{DailyStore, DayTotals};
 
+/// 账号编号在删除并重启后可能复用，创建时间用于区分不同实例。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexIdentity {
+    pub id: u64,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct CodexRequest {
+    pub account: CodexIdentity,
+    pub retried: bool,
+}
+
 /// 单条用量记录
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,6 +51,11 @@ pub struct UsageRecord {
     /// 账号 ID（None 表示旧数据或未知）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credential_id: Option<u64>,
+    /// 管理端展示的 Codex 账号快照，不参与 Kiro 凭据索引。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_account_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex: Option<CodexRequest>,
     /// 模型名称
     pub model: String,
     /// 输入 tokens
@@ -117,6 +136,8 @@ pub struct RecordOptions {
         crate::cache::PromptCacheUsage,
     )>,
     pub credential_id: Option<u64>,
+    pub codex_account_label: Option<String>,
+    pub codex: Option<CodexRequest>,
     pub client_ip: Option<String>,
     pub credits_used: Option<f64>,
     pub cache_read_input_tokens: Option<i32>,
@@ -537,6 +558,18 @@ impl UsageRecordStore {
             .unwrap_or_default()
     }
 
+    /// 指定账号的只读明细迭代器（按索引取引用，不克隆记录；供只读聚合使用）
+    pub(crate) fn iter_by_credential(
+        &self,
+        credential_id: u64,
+    ) -> impl Iterator<Item = &UsageRecord> {
+        self.cred_indices
+            .get(&credential_id)
+            .into_iter()
+            .flat_map(|indices| indices.iter())
+            .filter_map(|&idx| self.get(idx))
+    }
+
     pub(crate) fn max_api_key_id(&self) -> u32 {
         self.key_live
             .iter()
@@ -676,6 +709,8 @@ impl UsageTracker {
         let RecordOptions {
             cache_details,
             credential_id,
+            codex_account_label,
+            codex,
             client_ip,
             credits_used,
             cache_read_input_tokens,
@@ -688,11 +723,23 @@ impl UsageTracker {
             user_agent,
             protocol,
         } = options;
-        let cost = calculate_cost(&model, input_tokens, output_tokens);
+        // Codex 请求按 Codex 公开价估算，不能落入 Claude 的 Sonnet 兜底价
+        let cost = if codex.is_some() {
+            pricing::calculate_codex_cost(
+                &model,
+                input_tokens,
+                output_tokens,
+                cache_read_input_tokens.unwrap_or(0),
+            )
+        } else {
+            calculate_cost(&model, input_tokens, output_tokens)
+        };
         let mut records = self.records.write();
         let record = UsageRecord {
             api_key_id,
             credential_id,
+            codex_account_label,
+            codex,
             model,
             input_tokens,
             output_tokens,
@@ -742,7 +789,10 @@ impl UsageTracker {
         let mut by_model: HashMap<String, DayTotals> = HashMap::new();
         for (k, t) in self.daily.read().iter_key(api_key_id) {
             total.merge(t);
-            by_model.entry(k.model.clone()).or_default().merge(t);
+            by_model
+                .entry(aggregate::canonical_model_name(&k.model))
+                .or_default()
+                .merge(t);
             if let Some((from, to)) = window
                 && from <= k.date.as_str()
                 && k.date.as_str() <= to
@@ -836,6 +886,7 @@ impl UsageTracker {
 }
 
 mod aggregate;
+mod credential_stats;
 mod daily;
 mod export;
 mod outcome;
@@ -846,6 +897,9 @@ mod pricing;
 mod tests;
 
 pub use daily::UsageFilter;
+pub use pagination::{UsageRecordItem, UsageRecordPricing};
+// admin 层按名引用 CredentialUsageStats（fill_api_key_metadata 辅助函数参数类型）
+pub use credential_stats::CredentialUsageStats;
 pub use export::{ExportAudience, ExportScope};
 pub use outcome::RequestGuard;
 pub(crate) use pricing::{

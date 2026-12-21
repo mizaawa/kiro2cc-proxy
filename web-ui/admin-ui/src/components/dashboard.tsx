@@ -9,6 +9,9 @@ import { Card, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { type AccountStatusFilter } from '@/components/account-toolbar'
 import { ApiKeysPanel } from '@/components/api-keys-panel'
+import { CodexAccountsPage } from '@/components/codex/codex-accounts-page'
+import { Segmented } from '@/components/toolbar'
+import { useCodexAccounts, useCodexEnabled } from '@/hooks/use-codex'
 import { ApiKeyDetailPage } from '@/components/api-key-detail-page'
 import { CredentialDetailPage } from '@/components/credential-detail-page'
 import { ThrottleLogPage } from '@/components/throttle-log-page'
@@ -24,6 +27,9 @@ import type { CustomRange } from '@/components/daily-shared'
 import { DailyStatsPage, type RangeKey } from '@/components/daily-stats-page'
 import { DailySummaryPage, type SummaryRangeKey } from '@/components/daily-summary-page'
 import { ModelListPage } from '@/components/model-list-page'
+import { TestConnectionDialog } from '@/components/test-connection-dialog'
+import { AccountUsageDialog } from '@/components/account-usage-dialog'
+import type { LogJumpRange } from '@/lib/account-usage'
 import { PlaygroundPage } from '@/components/playground/playground-page'
 import { ChangelogPage } from '@/components/changelog-page'
 import { SystemPromptsPage } from '@/components/system-prompts-page'
@@ -96,6 +102,8 @@ export function Dashboard({ onLogout }: DashboardProps) {
   const [balanceDialogOpen, setBalanceDialogOpen] = useState(false)
   const [modelsDialogOpen, setModelsDialogOpen] = useState(false)
   const [modelsCredentialId, setModelsCredentialId] = useState<number | null>(null)
+  const [testConnectionCredentialId, setTestConnectionCredentialId] = useState<number | null>(null)
+  const [usageCredentialId, setUsageCredentialId] = useState<number | null>(null)
   const [kiroSocialDialogOpen, setKiroSocialDialogOpen] = useState(false)
   const [kiroDeviceDialogOpen, setKiroDeviceDialogOpen] = useState(false)
   const [kiroLoginChoiceOpen, setKiroLoginChoiceOpen] = useState(false)
@@ -145,6 +153,12 @@ export function Dashboard({ onLogout }: DashboardProps) {
   const { mutate: resetFailure } = useResetFailure()
   const { mutate: refreshModelCounts } = useRefreshModelCounts()
   const { data: dailyUsageData } = useDailyUsage()
+  const { data: codexEnabledData } = useCodexEnabled()
+  // 账号管理页的数据源：Codex 开关开启时多出一个 Codex 标签，关闭时页面与此前完全一致
+  const [provider, setProvider] = useState<'kiro' | 'codex'>('kiro')
+  const codexOn = codexEnabledData?.enabled === true
+  // Codex 标签上的账号数：与 CodexAccountsPage 共用同一 queryKey 缓存，切页不重复请求
+  const { data: codexAccountsData } = useCodexAccounts(codexOn)
   const { data: uiPreferences } = useUiPreferences()
   const { mutate: saveUiPreferences } = useUpdateUiPreferences()
   // 余额拉取逻辑群（缓存清理 / 首次拉取 / 返回刷新 / 切 tab 刷新 / 新增账号拉取 / 积分重算）
@@ -199,6 +213,21 @@ export function Dashboard({ onLogout }: DashboardProps) {
 
   // ===== 指标条派生数据（仅用现有接口，缺数据一律降级为 null）=====
   const allCredentials = data?.credentials ?? []
+  // 关闭开关时不计 Codex：useCodexAccounts 停止后缓存数据仍会保留
+  const codexAccountCount = codexOn ? (codexAccountsData?.accounts.length ?? 0) : 0
+  // Kiro / Codex 切换 Tab：放进账号管理页头的面包屑行右侧，Kiro 与 Codex 两个分支共用
+  const providerTabs = codexOn ? (
+    <Segmented
+      value={provider}
+      onChange={setProvider}
+      groupLabel={t('codex.providerTabs')}
+      size="sm"
+      options={[
+        { key: 'kiro', label: 'Kiro', count: allCredentials.length },
+        { key: 'codex', label: 'Codex', count: codexAccountCount },
+      ]}
+    />
+  ) : undefined
   const nowMs = useNowTick()
   const previousTick = useRef(nowMs)
   useEffect(() => {
@@ -268,7 +297,7 @@ export function Dashboard({ onLogout }: DashboardProps) {
   }, [apiKeys, dailyApiKeyId])
   useEffect(() => {
     const credentials = data?.credentials
-    if (dailyCredentialId === null || credentials === undefined) return
+    if (dailyCredentialId === null || dailyCredentialId < 0 || credentials === undefined) return
     if (!credentials.some((c) => c.id === dailyCredentialId)) setDailyCredentialId(null)
   }, [data?.credentials, dailyCredentialId])
 
@@ -373,6 +402,27 @@ export function Dashboard({ onLogout }: DashboardProps) {
   const handleViewBalance = (id: number) => {
     setSelectedCredentialId(id)
     setBalanceDialogOpen(true)
+  }
+
+  // 使用详情弹窗「查看日志」：跳转到使用日志页并带上该账号筛选与对应区间
+  const handleUsageViewLogs = (credentialId: number, jump: LogJumpRange) => {
+    setUsageCredentialId(null)
+    setActiveTab('credentials')
+    setDetailKeyId(null)
+    setDetailCredentialId(null)
+    setDailyApiKeyId(null)
+    setDailyCredentialId(credentialId)
+    setDailyFromSidebar(true)
+    setDailyDetailFromSummary(false)
+    if (jump.kind === 'preset') {
+      setDailyCustomRange(null)
+      setDailyRange(jump.range)
+    } else {
+      setDailyCustomRange({ from: jump.from, to: jump.to })
+      setDailyRange('custom')
+    }
+    setDailyView('list')
+    setDailyStatsRemountKey((k) => k + 1)
   }
 
   // 单账号重查余额（行内「更多 → 重新查询余额」）：与批量查询共用 loadingBalanceIds / balanceMap，
@@ -797,7 +847,7 @@ export function Dashboard({ onLogout }: DashboardProps) {
     {
       title: t('dashboard.navMain'),
       items: [
-        { key: 'credentials', label: t('dashboard.navCredentials'), icon: Server, count: data && data.credentials.length > 0 ? data.credentials.length : undefined, active: activeTab === 'credentials' && dailyView === null, onClick: () => { setActiveTab('credentials'); setDetailKeyId(null); setDetailCredentialId(null); setDailyView(null) } },
+        { key: 'credentials', label: t('dashboard.navCredentials'), icon: Server, count: data && allCredentials.length + codexAccountCount > 0 ? allCredentials.length + codexAccountCount : undefined, active: activeTab === 'credentials' && dailyView === null, onClick: () => { setActiveTab('credentials'); setDetailKeyId(null); setDetailCredentialId(null); setDailyView(null) } },
         { key: 'apikeys', label: 'API Keys', icon: Key, count: apiKeys && apiKeys.length > 0 ? apiKeys.length : undefined, active: activeTab === 'apikeys', onClick: () => { setActiveTab('apikeys'); setDetailKeyId(null); setDetailCredentialId(null); setDailyView(null) } },
         { key: 'daily', label: t('dashboard.navDailyStats'), icon: BarChart2, count: undefined, active: dailyView !== null, onClick: () => { resetDailyStatsView(); setDailyFromSidebar(true) } },
         { key: 'models', label: t('dashboard.navModels'), icon: Boxes, count: undefined, active: activeTab === 'models', onClick: () => { setActiveTab('models'); setDetailKeyId(null); setDetailCredentialId(null); setDailyView(null) } },
@@ -959,8 +1009,17 @@ export function Dashboard({ onLogout }: DashboardProps) {
         /* 整页撑满视口的 flex 列：页头/指标条/工具栏自然高度，凭据列表面板吃满剩余空间并在内部滚动。
            56px 补偿 <main> 的 py-7（28px × 2），与使用日志页同口径 */
         <div className="flex h-[calc(100vh-56px)] min-h-[480px] flex-col">
+        {codexOn && provider === 'codex' ? (
+          <CodexAccountsPage
+            onViewLogs={(id, range) => handleUsageViewLogs(-id, range)}
+            crumbExtra={providerTabs}
+            onOpenDocs={() => { setActiveTab('docs'); setDetailKeyId(null); setDetailCredentialId(null); setDailyView(null) }}
+          />
+        ) : (
+        <>
         {/* 页头 + 指标条（自本文件拆出，纯代码搬移） */}
         <DashboardHeadMetrics
+          crumbExtra={providerTabs}
           total={data?.total ?? 0}
           enabledCount={allCredentials.length - disabledCredentialCount}
           disabledCredentialCount={disabledCredentialCount}
@@ -1044,10 +1103,14 @@ export function Dashboard({ onLogout }: DashboardProps) {
             setModelsCredentialId(id)
             setModelsDialogOpen(true)
           }}
+          onTestConnection={setTestConnectionCredentialId}
+          onViewUsage={setUsageCredentialId}
           handleViewBalance={handleViewBalance}
           setDetailCredentialId={setDetailCredentialId}
           handleRefetchBalance={handleRefetchBalance}
         />
+        </>
+        )}
         </div>
         )}
       </main>
@@ -1081,6 +1144,30 @@ export function Dashboard({ onLogout }: DashboardProps) {
         verifyProgress={verifyProgress}
         verifyResults={verifyResults}
         handleCancelVerify={handleCancelVerify}
+      />
+
+      {/* 测试连接：只发往被点账号，流式展示上游输出与耗时 */}
+      <TestConnectionDialog
+        // 弹窗常驻不卸载，按账号换 key 让状态（模型 / 输出 / 结果）随账号隔离
+        key={testConnectionCredentialId ?? 'closed'}
+        credentialId={testConnectionCredentialId}
+        open={testConnectionCredentialId !== null}
+        onOpenChange={(open) => {
+          if (!open) setTestConnectionCredentialId(null)
+        }}
+      />
+
+      {/* 使用详情：按账号换 key 让 Tab / 范围等状态随账号隔离 */}
+      <AccountUsageDialog
+        key={usageCredentialId ?? 'closed'}
+        credentialId={usageCredentialId}
+        credential={data?.credentials.find((c) => c.id === usageCredentialId) ?? null}
+        stateFor={stateFor}
+        open={usageCredentialId !== null}
+        onOpenChange={(open) => {
+          if (!open) setUsageCredentialId(null)
+        }}
+        onViewLogs={handleUsageViewLogs}
       />
     </div>
   )

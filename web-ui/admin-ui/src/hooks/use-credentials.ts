@@ -35,6 +35,8 @@ import {
   setGlobalSyncZero,
   type CacheSwitch,
   deleteCacheProfile,
+  getRedact,
+  setRedact,
   getCliProtocol,
   setCliProtocol,
   getDumpKiroBody,
@@ -62,6 +64,7 @@ import {
   getCredentialUsageSummary,
   getCredentialTodaySummary,
   getCredentialRangeSummary,
+  getCredentialUsageStats,
   getDailyUsage,
   getDailyUsageRecords,
   getUsageRecordsByRange,
@@ -74,6 +77,7 @@ import {
   getUiPreferences,
   updateUiPreferences,
 } from '@/api/credentials'
+import { getCodexAccountModels } from '@/api/codex'
 import type {
   AddCredentialRequest,
   UpdateCredentialRequest,
@@ -402,6 +406,19 @@ export function useDeleteCacheProfile() {
   })
 }
 
+// 隐私脱敏开关
+export function useRedact(kind: 'secrets' | 'personal') {
+  return useQuery({ queryKey: ['redact', kind], queryFn: () => getRedact(kind) })
+}
+
+export function useSetRedact(kind: 'secrets' | 'personal') {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (enabled: boolean) => setRedact(kind, enabled),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['redact', kind] }),
+  })
+}
+
 // 获取全局 kiro-cli 请求形态开关
 export function useCliProtocol() {
   return useQuery({
@@ -617,6 +634,20 @@ export function useCredential30DaysSummary(id: number, enabled = true) {
   })
 }
 
+// 查询单账号用量详情统计（60s 自动刷新；days=0 表示全部；id 为 null 时停止请求）
+export function useCredentialUsageStats(id: number | null, days: number, enabled = true) {
+  return useQuery({
+    queryKey: ['credentialUsageStats', id, days],
+    queryFn: () => {
+      if (id === null) throw new Error('credentialUsageStats: credential id is null')
+      return getCredentialUsageStats(id, days)
+    },
+    enabled: enabled && id !== null && id > 0,
+    refetchInterval: 60000,
+    placeholderData: keepPreviousData,
+  })
+}
+
 // ============ RPM 监控 Hooks ============
 
 // 查询实时 RPM 数据（每 5 秒刷新）
@@ -670,11 +701,23 @@ export function useCredentialModels(id: number | null) {
   })
 }
 
+export function isCodexOnly(key: ApiKeyItem | null) {
+  return !!key?.boundCodexIds?.length && !key.boundCredentialIds?.length
+}
+
 // 对话模型取当前 Key 可用账号的并集，不复用任意单账号的全局模型列表
 export function usePlaygroundModels(key: ApiKeyItem | null) {
   const credentials = useCredentials()
+  const codexOnly = isCodexOnly(key)
+  const codex = useQuery({
+    queryKey: ['playground-codex-models', key?.id, key?.boundCodexIds],
+    queryFn: () => getCodexAccountModels(key!.id),
+    enabled: codexOnly,
+    staleTime: 0,
+    retry: false,
+  })
   const boundIds = key?.boundCredentialIds
-  const ids = key && !credentials.isError
+  const ids = key && !codexOnly && !credentials.isError
     ? (credentials.data?.credentials ?? [])
         .filter((c) => !c.disabled && (!boundIds?.length || boundIds.includes(c.id)))
         .map((c) => c.id)
@@ -686,6 +729,14 @@ export function usePlaygroundModels(key: ApiKeyItem | null) {
       retry: false,
     })),
   })
+  if (codexOnly) {
+    return {
+      models: codex.isSuccess && !codex.isFetching ? codex.data.data : [],
+      isPending: codex.isPending || codex.isFetching,
+      isError: codex.isError || (codex.data?.failed ?? 0) > 0,
+      refetch: codex.refetch,
+    }
+  }
   const isPending = key !== null && (credentials.isPending || queries.some((q) => q.isPending))
   const models = new Map<string, ModelItem>()
   if (!isPending && !credentials.isError) {
@@ -808,7 +859,7 @@ export function useUsageByModel(from?: string, to?: string, filter?: UsageLogFil
   return useQuery({
     queryKey: ['usageByModel', from ?? null, to ?? null, apiKeyId, credentialId],
     queryFn: () => getUsageByModel(from, to, { apiKeyId, credentialId }),
-    placeholderData: keepPreviousData,
+    placeholderData: credentialId != null && credentialId < 0 ? undefined : keepPreviousData,
     refetchInterval: 60000,
   })
 }
