@@ -69,6 +69,46 @@ const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub fn build_release_notes() -> Vec<ReleaseNote> {
     let mut notes = vec![
         ReleaseNote {
+            version: "3.8.0".to_string(),
+            is_latest: false,
+            groups: vec![
+                feat_group(vec![
+                    Bilingual::new(
+                        "合并上游 v3.6.13 和 v3.6.14。账号管理新增可选的 Codex 账号池，可按 API Key 绑定账号；默认关闭，现有 Kiro 配置无需修改。",
+                        "Merged upstream v3.6.13 and v3.6.14. Account management now supports an optional Codex pool with per-key account bindings. It is off by default and requires no changes to existing Kiro configurations.",
+                    ),
+                    Bilingual::new(
+                        "设置页可分别开启密钥和个人信息脱敏。两项默认关闭；开启任一项时，不支持脱敏的 Codex 直连请求会返回 503，不会转发原文。",
+                        "Settings now offers separate switches for secret and personal data redaction. Both default to off. If either is enabled, direct Codex requests return 503 instead of forwarding unredacted data.",
+                    ),
+                    Bilingual::new(
+                        "账号页可测试连接、按时间范围查看用量和模型分布。点击使用日志中的请求可查看费用明细、耗时和缓存用量。",
+                        "Test connections and inspect account usage by date range and model. Select a request in the usage log to see its costs, latency and cache usage.",
+                    ),
+                ]),
+                improve_group(vec![
+                    Bilingual::new(
+                        "对话页支持搜索历史会话和渲染 Mermaid 图表，系统提示词预设扩充到 16 套。",
+                        "Search past conversations and view Mermaid diagrams in chat. The system prompt library now includes 16 presets.",
+                    ),
+                    Bilingual::new(
+                        "管理密码连续输错 5 次后，登录将暂时锁定 10 分钟。",
+                        "Five consecutive incorrect admin password attempts now trigger a 10-minute login lockout.",
+                    ),
+                ]),
+                fix_group(vec![
+                    Bilingual::new(
+                        "Codex 直连也遵循每个 API Key 的缓存策略和全局同步零缓存开关。同步与流式响应按各自策略上报，账号统计与计费仍使用原始用量。",
+                        "Direct Codex requests honor per-key cache profiles and the global zero-cache setting for non-streaming responses. JSON and streaming responses follow their respective policies while account totals and billing use original usage.",
+                    ),
+                    Bilingual::new(
+                        "API Key 的缓存配置与账号绑定独立保存。删除缓存配置不会解除账号绑定，编辑账号绑定也不会重置已有缓存策略。",
+                        "Cache profiles and account bindings are saved independently. Removing a profile preserves account bindings, and editing bindings keeps the existing cache policy.",
+                    ),
+                ]),
+            ],
+        },
+        ReleaseNote {
             version: "3.7.5".to_string(),
             is_latest: false,
             groups: vec![
